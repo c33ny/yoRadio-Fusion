@@ -143,6 +143,10 @@ class Audio {
     uint32_t         getAudioFilePosition();
     bool             setAudioFilePosition(uint32_t pos);
     uint16_t         getVUlevel();
+    /* 累计真正送进 I2S 的样本数（每通道）。这是"是否真的出声"的唯一物理真值：
+       inBufferFilled() 只反映收到的字节，getAudioCurrentTime() 按"累计字节/平均码率"估算，
+       两者在滴流台上都会前进，无法区分"收到数据"和"解出音频"。 */
+    uint32_t         getI2sSamplesOut() { return m_i2sSamplesOut; }
     uint32_t         inBufferFilled();  // returns the number of stored bytes in the inputbuffer
     uint32_t         inBufferFree();    // returns the number of free bytes in the inputbuffer
     uint32_t         getInBufferSize(); // returns the size of the inputbuffer in bytes
@@ -399,6 +403,7 @@ class Audio {
     uint8_t        m_M4A_chConfig = 0;              // set in read_M4A_Header
     uint16_t       m_M4A_sampleRate = 0;            // set in read_M4A_Header
     int16_t        m_validSamples = 0;              //
+    volatile uint32_t m_i2sSamplesOut = 0;           // 累计送 I2S 的样本数（每通道）
     int16_t        m_curSample = 0;                 //
     uint16_t       m_dataMode = 0;                  // Statemaschine
     uint16_t       m_streamTitleHash = 0;           // remember streamtitle, ignore multiple occurence in metadata

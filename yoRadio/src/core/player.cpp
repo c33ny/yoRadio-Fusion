@@ -11,7 +11,10 @@
 #include "../displays/tools/l10n.h"
 #include "../pluginsManager/pluginsManager.h"
 #ifdef USE_NEXTION
-#include "../displays/nextion.h"
+  #include "../displays/nextion.h"
+#endif
+#if I2S_DOUT != 255 && ES8311_ENABLE
+  #include "../audioI2S/es8311.h"
 #endif
 Player player;
 QueueHandle_t playerQueue;
@@ -56,18 +59,34 @@ void Player::init() {
   _resumeFilePos = 0;
   _hasError=false;
   playerQueue = xQueueCreate( 8, sizeof( playerRequestParams_t ) ); //volt 5
+  /* MUTE_PIN 必须先 pinMode 再 setOutputPins(), 否则 setOutputPins 里的
+     digitalWrite 会报 "IO n is not set as GPIO" (S3 上尤其明显) */
+  if(MUTE_PIN!=255) pinMode(MUTE_PIN, OUTPUT);
   setOutputPins(false);
   delay(50);
 #ifdef MQTT_ROOT_TOPIC
   memset(burl, 0, MQTT_BURL_SIZE);
 #endif
-  if(MUTE_PIN!=255) pinMode(MUTE_PIN, OUTPUT);
   #if I2S_DOUT!=255
     #if !I2S_INTERNAL
       #ifndef I2S_MCLK
         setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
       #else
         setPinout(I2S_BCLK, I2S_LRC, I2S_DOUT, I2S_MCLK);
+      #endif
+      /* ES8311 codec 初始化: 必须放在 setPinout 之后
+         (MCLK 引脚此时已由 I2S 外设输出, codec 才能锁定时钟)
+         Wire 由 config.cpp 的 Wire.begin(TS_SDA, TS_SCL) 初始化过,
+         触摸与 codec 共用 15/16 这条总线, 这里不能再 begin 一次 */
+      #if ES8311_ENABLE
+        {
+          static ES8311 es8311(&Wire);
+          if(es8311.begin(44100, 256, ES8311_VOLUME)) {
+            Serial.println("##[BOOT]#\tES8311 codec ready");
+          } else {
+            Serial.println("##[BOOT]#\tES8311 codec INIT FAILED");
+          }
+        }
       #endif
     #endif
   #else
@@ -156,6 +175,9 @@ void Player::_stop(bool alreadyStopped){
     config.stopedSdStationId = config.lastStation();
   }
   _status = STOPPED;
+  /* 停止后不再等待新台数据，避免超时跳台逻辑在停止状态下误触发 */
+  playStartedMs = 0;
+  playAudioSeen = false;
   setOutputPins(false);
   if(!_hasError) config.setTitle((display.mode()==LOST || display.mode()==UPDATING)?"":LANG::const_PlStopped);
   config.station.bitrate = 0;
@@ -389,6 +411,9 @@ void Player::_play(uint16_t stationId) {
   connproc = true;
   if(isConnected){
     _status = PLAYING;
+    /* TCP 连上不等于出声：流可能迟迟不来或解不出音频。
+       从这里开始计时，由 timekeeper 的 1s 检查决定是否超时跳台。 */
+    markPlayStart();
     config.configPostPlaying(stationId);
     setOutputPins(true);
     if (player_on_start_play) player_on_start_play();
@@ -456,7 +481,26 @@ void Player::prev() {
   sendCommand({PR_PLAY, config.lastStation()});
 }
 
+void Player::markPlayStart(){
+  playStartedMs = millis();
+  playAudioSeen = false;
+  /* 故意不清 skipFailCount：连续失败要跨台累积，
+     只有真正拿到音频数据（markAudioSeen）才清零。 */
+}
+
+void Player::markAudioSeen(){
+  if(!playAudioSeen){
+    playAudioSeen = true;
+    skipFailCount = 0;
+  }
+}
+
 void Player::next() {
+  /* 立即重置跳台计时：next() 只发命令，_play() 要等 loop 处理，
+     且连接失败时 _play 走 else 分支根本不会 markPlayStart()。
+     不在这里设基准的话，timekeeper 会用上一次的时间戳连续判超时，
+     一秒内把列表连跳几台。 */
+  markPlayStart();
   uint16_t lastStation = config.lastStation();
   if (config.getMode() != PM_SDCARD) {
     // WEB + DLNA: always sequential wrap

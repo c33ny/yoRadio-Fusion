@@ -36,6 +36,13 @@ class Player: public Audio {
     bool lockOutput = true;
     bool resumeAfterUrl = false;
     volatile bool connproc = true;
+    /* 换台超时跳台状态，参数见 myoptions.h 的 STALL_SKIP_SEC / STALL_SKIP_MAX。
+       playStartedMs=0 表示当前没有在等待新台出数据。 */
+    volatile uint32_t playStartedMs = 0;    // 本次换台的起始 millis()
+    volatile bool     playAudioSeen = false; // 本次换台后是否已见到音频数据
+    volatile uint8_t  skipFailCount = 0;    // 连续因超时跳台的次数
+    void markPlayStart();                   // 换台开始：重置计时与"已出声"标志
+    void markAudioSeen();                   // 见到音频数据：确认为有效台，清零连续计数
     uint32_t sd_min, sd_max;
     #ifdef MQTT_ROOT_TOPIC
     char      burl[MQTT_BURL_SIZE];  /* buffer for browseUrl  */

@@ -1,0 +1,201 @@
+# =============================================================================
+# yoRadio Fusion (ESP32-S3 ES3C28P) — Home Assistant MQTT integration
+# =============================================================================
+#
+# Merge the blocks below into your existing configuration.yaml. Nothing here
+# needs a restart of the radio; only HA has to be reloaded.
+#
+# ── Topic layout (both sides verified against the source) ────────────────────
+#
+#   firmware  yoRadio/mqttoptions.h : #define MQTT_ROOT_TOPIC "yoradio/"
+#             builds topics with  sprintf(topic, "%s%s", MQTT_ROOT_TOPIC, "cmd")
+#
+#   component HA/custom_components/yoradio/media_player.py : root_topic + '/cmd'
+#
+#   → configuration.yaml must use  root_topic: yoradio   (NO trailing slash)
+#     so both sides meet on "yoradio/command". Adding the slash in both places
+#     produces "yoradio//command" and every entity stays unavailable.
+#
+#   yoradio/status    {"status":0|1,"station":N,"name":"..","title":"..","on":0|1}
+#   yoradio/volume    0..100                          (retained, plain number)
+#   yoradio/playlist  http://<device-ip>/data/playlist.csv   (retained)
+#   yoradio/station   {"id":N,"count":M,"name":"..","url":"..","ovol":K}
+#   yoradio/command   ← everything HA writes goes here
+#
+# ── What can be sent on yoradio/command ──────────────────────────────────────
+#
+# The firmware parses this topic in onMqttMessage() (yoRadio/src/core/mqtt.cpp).
+# Only these payloads are understood; anything else is silently dropped:
+#
+#   turnon              screen on, resumes the last station if smartstart==1
+#   turnoff             screen off + stop playback
+#   vol <0..100>        absolute volume, yoRadio's native percentage scale
+#                       (0..255 is still accepted and rescaled by the firmware,
+#                        but always send 0..100 to keep the display in sync)
+#   play <1..N>         select station N from the playlist
+#   start               play the last station
+#   stop                stop playback
+#   toggle              play/stop
+#   prev / next         previous / next station
+#   volm / volp         one volume step down / up
+#   <url containing ://>  stream that URL directly (bypasses the playlist)
+#
+# Note: the telnet console supports far more (dim, balance, reboot, ...) but
+# those take a separate value argument, and this MQTT path cannot deliver one,
+# so only the argument-free words above survive cmd.exec()'s exact match.
+#
+# ── Broker ───────────────────────────────────────────────────────────────────
+# Mosquitto add-on at <broker-ip>:1883, credentials <mqtt-user> / <mqtt-password>
+# (already compiled into the firmware — do not change them here).
+# =============================================================================
+
+
+# =============================================================================
+# 1) Media player — the main control surface
+# =============================================================================
+# Uses the custom component shipped in HA/custom_components/yoradio.
+# Copy that folder to <config>/custom_components/yoradio/ first, then restart HA.
+#
+# This gives you: play / pause / stop / next / prev / volume / volume step /
+# source selection from the playlist / play_media for arbitrary URLs /
+# now-playing title.
+media_player:
+  - platform: yoradio
+    name: yoRadio
+    root_topic: yoradio
+    max_volume: "100"
+
+
+# =============================================================================
+# 2) Power switch — mirrors the display/screen state
+# =============================================================================
+# `on` in the status payload is config.store.dspon, i.e. the screen power state,
+# not the audio state. The firmware republishes status immediately when this
+# changes (Config::setDspOn), so the switch reacts without polling.
+#
+# turnoff also stops playback (the firmware does both in one branch), which is
+# why the switch is a convenient "everything off" button.
+switch:
+  - platform: mqtt
+    name: "yoRadio Power"
+    unique_id: yoradio_power
+    icon: mdi:radio
+    state_topic: "yoradio/status"
+    value_template: "{{ 'ON' if value_json.on == 1 else 'OFF' }}"
+    availability_topic: "yoradio/status"
+    availability_template: "{{ 'online' if value_json is defined else 'offline' }}"
+    command_topic: "yoradio/command"
+    payload_on: "turnon"
+    payload_off: "turnoff"
+    state_on: "ON"
+    state_off: "OFF"
+    optimistic: false
+    retain: false
+    qos: 1
+
+
+# =============================================================================
+# 3) Volume number — absolute 0..100
+# =============================================================================
+# The media_player already exposes volume in HA's usual 0.0..1.0 range, which is
+# what dashboards and voice assistants expect. This extra number entity is handy
+# when you want to type an exact value or drive an automation with integers.
+number:
+  - platform: mqtt
+    name: "yoRadio Volume"
+    unique_id: yoradio_volume
+    icon: mdi:volume-high
+    state_topic: "yoradio/volume"
+    command_topic: "yoradio/command"
+    command_template: "vol {{ value | int }}"
+    min: 0
+    max: 100
+    step: 1
+    mode: slider
+    retain: false
+    qos: 1
+
+
+# =============================================================================
+# 4) Sensors — now playing, station, stream URL, bitrate
+# =============================================================================
+sensor:
+  # Current ICY metadata line (artist / track / program name).
+  # Falls back to the station name when a station sends no metadata, because
+  # player.cpp substitutes it once the stream connects.
+  - platform: mqtt
+    name: "yoRadio Now Playing"
+    unique_id: yoradio_now_playing
+    icon: mdi:music-note
+    state_topic: "yoradio/status"
+    value_template: "{{ value_json.title }}"
+    availability_topic: "yoradio/status"
+    availability_template: "{{ 'online' if value_json is defined else 'offline' }}"
+
+  # Station name as it appears on the display.
+  - platform: mqtt
+    name: "yoRadio Station"
+    unique_id: yoradio_station_name
+    icon: mdi:radio-tower
+    state_topic: "yoradio/status"
+    value_template: "{{ value_json.name }}"
+
+  # Station index / playlist size — useful for "skip if last station" logic.
+  - platform: mqtt
+    name: "yoRadio Station Index"
+    unique_id: yoradio_station_index
+    icon: mdi:format-list-numbered
+    state_topic: "yoradio/station"
+    value_template: "{{ value_json.id }}"
+
+  - platform: mqtt
+    name: "yoRadio Playlist Size"
+    unique_id: yoradio_playlist_size
+    icon: mdi:format-list-bulleted
+    state_topic: "yoradio/station"
+    value_template: "{{ value_json.count }}"
+
+  # Exact stream URL currently in use. Handy for debugging a dead station and
+  # for piping the stream into another player.
+  - platform: mqtt
+    name: "yoRadio Stream URL"
+    unique_id: yoradio_stream_url
+    icon: mdi:link-variant
+    state_topic: "yoradio/station"
+    value_template: "{{ value_json.url }}"
+
+  # Per-station output volume correction (ovol, in percent-ish units).
+  # The firmware applies volToI2S(): map(volume, 0, 100 - ovol, 0, 100), so a
+  # station with a high ovol sounds quieter at the same master volume.
+  - platform: mqtt
+    name: "yoRadio Station Volume Trim"
+    unique_id: yoradio_station_ovol
+    icon: mdi:tune-vertical
+    state_topic: "yoradio/station"
+    value_template: "{{ value_json.ovol }}"
+    entity_category: diagnostic
+
+  # Playback state as a plain string — for automations and history graphs.
+  - platform: mqtt
+    name: "yoRadio Playback State"
+    unique_id: yoradio_playback_state
+    icon: mdi:play-circle-outline
+    state_topic: "yoradio/status"
+    value_template: >-
+      {% if value_json.status == 1 %}playing{% else %}stopped{% endif %}
+    json_attributes_topic: "yoradio/status"
+    json_attributes_template: "{{ value_json | tojson }}"
+
+
+# =============================================================================
+# 5) Binary sensor — is audio actually playing
+# =============================================================================
+binary_sensor:
+  - platform: mqtt
+    name: "yoRadio Playing"
+    unique_id: yoradio_playing
+    icon: mdi:play
+    state_topic: "yoradio/status"
+    value_template: "{{ 'ON' if value_json.status == 1 and value_json.on == 1 else 'OFF' }}"
+    availability_topic: "yoradio/status"
+    availability_template: "{{ 'online' if value_json is defined else 'offline' }}"

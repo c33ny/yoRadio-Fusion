@@ -239,9 +239,8 @@ void Telnet::on_input(const char* str, uint8_t clientId) {
     }
     int volume;
     if (sscanf(str, "vol(%d)", &volume) == 1 || sscanf(str, "cli.vol(\"%d\")", &volume) == 1 || sscanf(str, "vol %d", &volume) == 1) {
-      if (volume < 0) volume = 0;
-      if (volume > 254) volume = 254;
-      player.setVol(volume);
+      /* 同 MQTT：外部客户端可能按 0..255 发，统一折算到 0..100 */
+      player.setVol(volNormalize(volume));
       return;
     }
     if (strcmp(str, "cli.audioinfo") == 0 || strcmp(str, "audioinfo") == 0) {

@@ -219,7 +219,9 @@ webserver.on("/dlna/append", HTTP_GET, [](AsyncWebServerRequest *request){
 /* ================= DLNA STATUS ================= */
 webserver.on("/dlna/status", HTTP_GET, [](AsyncWebServerRequest *request){
 //DLNA modplus
-  // Build után egyszer reseteljük a DLNA indexet 1-re, hogy a lista első eleme legyen aktív.
+  // Csak feljegyezzük az új build verziót (a kliens ebből látja, hogy frissült a lista).
+  // Az indexet NEM itt állítjuk 1-re: azt a dlna_worker BUILD ágában már megtettük
+  // (config.store.lastDlnaStation = 1), HTTP handlerből nem nyúlunk a lejátszáshoz.
   static uint32_t s_appliedBuildVer = 0;
   if (!g_dlnaStatus.busy &&
       g_dlnaStatus.ok &&
@@ -229,7 +231,8 @@ webserver.on("/dlna/status", HTTP_GET, [](AsyncWebServerRequest *request){
 
     s_appliedBuildVer = g_dlnaStatus.playlistVer;
 
-    Serial.println("[DLNA] Build completed → reset index to 1");
+    Serial.printf("[DLNA] build done, playlistVer=%u\n",
+                  (unsigned)g_dlnaStatus.playlistVer);
   }
 
   char buf[256];
@@ -472,6 +475,12 @@ webserver.on("/setClockFont", HTTP_GET, [](AsyncWebServerRequest *request){
   webserver.begin();
   //if(strlen(config.store.mdnsname)>0)
   //  MDNS.begin(config.store.mdnsname);
+  /* WS 保活：库默认 _keepAlivePeriod=0，即服务端永不发 ping。手机锁屏、
+     Wi-Fi 休眠或路由器 NAT 表项超时后，链路会被静默丢弃，两端都不知情，
+     下行推送持续积压到 128 条上限后开始丢帧，页面数据永久定格。
+     设为 10 秒可维持 NAT 映射，显著降低静默断链概率。
+     注意：本库 ping 不做 pong 超时判定，真正的自愈由前端 watchdog 负责。 */
+  websocket.keepAlivePeriod(10);
   websocket.onEvent(onWsEvent);
   webserver.addHandler(&websocket);
 #ifdef USE_DLNA //DLNA mod
@@ -572,9 +581,17 @@ void NetServer::processQueue(){
         if (config.getMode() == PM_WEB) {
           config.indexPlaylist();
           config.initPlaylist();
+          config.setViewCat(CAT_ALL);   /* 换表后回到"全部电台"，避免旧分类视图悬空 */
         }
 
         getPlaylist(clientId);
+      #ifdef MQTT_ROOT_TOPIC
+        /* playlist 主题是 retained 的, 用户在网页改完电台列表后要刷新,
+           否则 HA 的选源列表一直是旧的。
+           这个分支不填 wsBuf, 走不到下面那个通用发布块, 所以单独调。 */
+        mqttPublishPlaylist();
+        if (config.lastStation() > 0) mqttPublishStation();
+      #endif
         break;
       }
       case GETACTIVE: {
@@ -671,12 +688,14 @@ void NetServer::processQueue(){
                                   config.store.timeSyncInterval,
                                   config.store.timeSyncIntervalRTC); 
                                   break;
-      case GETWEATHER:    sprintf (wsBuf, "{\"wen\":%d,\"wlat\":\"%s\",\"wlon\":\"%s\",\"wkey\":\"%s\",\"wint\":%d}", 
+      case GETWEATHER:    sprintf (wsBuf, "{\"wen\":%d,\"wlat\":\"%s\",\"wlon\":\"%s\",\"wkey\":\"%s\",\"whost\":\"%s\",\"wint\":%d,\"aqi\":%d}", 
                                   config.store.showweather, 
                                   config.store.weatherlat, 
                                   config.store.weatherlon, 
                                   config.store.weatherkey,
-                                  config.store.weatherSyncInterval); 
+                                  config.store.weatherhost,
+                                  config.store.weatherSyncInterval,
+                                  (int)config.store.showaqi); 
                                   break;
       case GETCONTROLS:   sprintf (wsBuf, "{\"vols\":%d,\"enca\":%d,\"irtl\":%d,\"skipup\":%d,\"autoStartTime\":\"%s\",\"autoStopTime\":\"%s\"}", /* -------- Auto On-Off Timer -------- */
                                   config.store.volsteps, 
@@ -747,6 +766,8 @@ void NetServer::processQueue(){
   #ifdef MQTT_ROOT_TOPIC
       if (clientId == 0 && (request.type == STATION || request.type == ITEM || request.type == TITLE || request.type == MODE)) mqttPublishStatus();
       if (clientId == 0 && request.type == VOLUME) mqttPublishVolume();
+      /* 换台/换曲目时同步 station 主题, HA 的选源与"当前流地址"才不会落后 */
+      if (clientId == 0 && (request.type == STATION || request.type == ITEM)) mqttPublishStation();
   #endif
     }
   }
@@ -997,7 +1018,10 @@ void handleUpload(AsyncWebServerRequest *request, String filename, size_t index,
     }
   }else if(request->url()=="/update"){
     if (!index) {
-      int target = (request->getParam("updatetarget", true)->value() == "spiffs") ? U_SPIFFS : U_FLASH;
+      /* getParam(...,true) 在参数缺失时返回 nullptr，直接 ->value() 会
+         LoadProhibited 崩溃（curl 或精简前端不带 updatetarget 时必崩）。 */
+      AsyncWebParameter* upTar = request->getParam("updatetarget", true);
+      int target = (upTar && upTar->value() == "spiffs") ? U_SPIFFS : U_FLASH;
       Serial.printf("Update Start: %s\n", filename.c_str());
       player.sendCommand({PR_STOP, 0});
       display.putRequest(NEWMODE, UPDATING);

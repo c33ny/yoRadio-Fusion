@@ -9,11 +9,17 @@
 #include "network.h"
 #include "netserver.h"
 #include "timekeeper.h"
+#include "battery.h"
 #include "../pluginsManager/pluginsManager.h"
 #include "../displays/dspcore.h"
 #include "../displays/widgets/widgets.h"
 #include "../displays/widgets/pages.h"
 #include "../displays/tools/l10n.h"
+/* 汉字字库渲染 + 编码转换 (自检画面与编码归一化共用) */
+#if !defined(DSP_LCD)
+  #include "../displays/fonts/yo_freefonts.h"
+  #include "../displays/fonts/cn/cn_gbkconv.h"
+#endif
 
 Display display;
 #ifdef USE_NEXTION
@@ -107,6 +113,7 @@ Display::~Display() {
   delete _title1;
   delete _title2;
   delete _plcurrent;
+  delete _battery;
 }
 
 void Display::init() {
@@ -119,6 +126,59 @@ void Display::init() {
 #endif
   _bootStep = 0;
   dsp.initDisplay();
+
+#if defined(CN_FONT_SELFTEST) && CN_FONT_SELFTEST
+  /* ── 汉字字库自检画面 (仅供验证, 默认不编译) ──────────────────────────
+     在 myoptions.h 里加 #define CN_FONT_SELFTEST 1 即可启用。
+     显示 3 秒, 画出两档字号的汉字与混合串, 重点看:
+       1) 笔画边缘是否平滑 (4bit 灰度抗锯齿效果)
+       2) ASCII 与汉字同排时行高是否协调
+       3) GBK 自动转换是否正确
+     颜色直接用 RGB565 数值, 避免依赖各显示驱动的颜色宏命名。 */
+  {
+    const uint16_t CB_BLACK  = 0x0000;
+    const uint16_t CB_WHITE  = 0xFFFF;
+    const uint16_t CB_YELLOW = 0xFFE0;
+    const uint16_t CB_CYAN   = 0x07FF;
+
+    dsp.fillScreen(CB_BLACK);
+
+    /* 1) 12px 档 (textsize 1) —— 小字号最能看出锯齿改善 */
+    dsp.setCursor(6, 16);
+    yoPrintUtf8(dsp, "12px 网络电台播放中音量", CB_WHITE, CB_BLACK, &DejaVuSans13_HU);
+
+    /* 2) 16px 档 (textsize 2) —— 曲目名/列表主用档 */
+    dsp.setCursor(6, 48);
+    yoPrintUtf8(dsp, "16px 音乐之声汉字显示", CB_WHITE, CB_BLACK, &DejaVuSansBold12_HU);
+
+    /* 3) 中英混排 —— 验证 ASCII 走原字体、汉字走点阵后的行高协调 */
+    dsp.setCursor(6, 92);
+    yoPrintUtf8(dsp, "Deng Lijun - 月亮代表我的心", CB_WHITE, CB_BLACK, &DejaVuSansBold12_HU);
+    dsp.setCursor(6, 122);
+    yoPrintUtf8(dsp, "FM90.0 音乐之声", CB_WHITE, CB_BLACK, &DejaVuSansBold12_HU);
+
+    /* 4) 笔画密集的字 —— 抗锯齿最能体现价值的地方 */
+    dsp.setCursor(6, 156);
+    yoPrintUtf8(dsp, "麓 鑫 攀 疆 警 繁 叠 赢", CB_WHITE, CB_BLACK, &DejaVuSansBold12_HU);
+
+    /* 5) 彩色前景 —— 验证混色在不同前景色下都正确 (不应出现色偏) */
+    dsp.setCursor(6, 190);
+    yoPrintUtf8(dsp, "彩色前景 抗锯齿", CB_YELLOW, CB_BLACK, &DejaVuSansBold12_HU);
+
+    /* 6) GBK 编码串的自动识别与转换 (应为 "周杰伦 - 稻香") */
+    {
+      const char gbk[] = "\xD6\xDC\xBD\xDC\xC2\xD7 - \xB5\xBE\xCF\xE3";
+      char buf[192];
+      cnConvToUtf8(gbk, buf, sizeof(buf));
+      dsp.setCursor(6, 222);
+      yoPrintUtf8(dsp, buf, CB_CYAN, CB_BLACK, &DejaVuSansBold12_HU);
+    }
+
+    delay(5000);
+    dsp.fillScreen(CB_BLACK);
+  }
+#endif
+
   displayQueue=NULL;
   displayQueue = xQueueCreate( 5, sizeof( requestParams_t ) );
   while(displayQueue==NULL){;}
@@ -161,12 +221,16 @@ uint16_t Display::height(){ return dsp.height(); }
 #endif
 
 void Display::_bootScreen(){
+  Serial.printf("##DIAG#\tbootScreen begin ms=%lu\n", (unsigned long)millis());
   _boot = new Page();
   _boot->addWidget(new ProgressWidget(bootWdtConf, bootPrgConf, BOOT_PRG_COLOR, 0));
   _bootstring = (TextWidget*) &_boot->addWidget(new TextWidget(bootstrConf, 50, true, BOOT_TXT_COLOR, 0));
   _pager->addPage(_boot);
+  Serial.printf("##DIAG#\tbootScreen page added ms=%lu\n", (unsigned long)millis());
   _pager->setPage(_boot, true);
+  Serial.printf("##DIAG#\tbootScreen setPage done ms=%lu\n", (unsigned long)millis());
   dsp.drawLogo(bootLogoTop);
+  Serial.printf("##DIAG#\tbootScreen logo done ms=%lu\n", (unsigned long)millis());
   _bootStep = 1;
 }
 
@@ -226,6 +290,10 @@ void Display::_buildPager(){
   _nums->init(numConf, 10, false, config.theme.digit, config.theme.background);
   #ifndef HIDE_WEATHER
     _weather = new ScrollWidget("\007", weatherConf, config.theme.weather, config.theme.background);
+    /* 天气行的 textsize 与曲目名同为 2 (Bold12), 自动分档会落到 cn20,
+       汉字显得比同排 12px 英文大太多, 故单独降一档到 cn17。
+       曲目名/电台名/列表不受影响, 仍走自动分档 (cn20)。 */
+    _weather->setCnPx(17);
    #if DSP_MODEL==DSP_ILI9488 || DSP_MODEL==DSP_ILI9486 || DSP_MODEL==DSP_NV3041A || DSP_MODEL==DSP_ST7796 || DSP_MODEL==DSP_ILI9341 || DSP_MODEL==DSP_ST7789 || DSP_MODEL==DSP_ST7789_170
     _weatherIcon  = new WeatherIconWidget();
     _weatherIcon->init(getWeatherIconConf(), config.theme.background);
@@ -262,8 +330,13 @@ void Display::_buildPager(){
   // Állomás sorszám és lejátszás mód widgetek (meta sor bal/jobb oldala)
   #if STATION_WIDGETS
    #if DSP_MODEL!=DSP_ST7735 && DSP_MODEL!=DSP_ST7789_240 && DSP_MODEL!=DSP_GC9A01 && DSP_MODEL!=DSP_GC9A01A && DSP_MODEL!=DSP_GC9A01_I80
+    #if BATTERY_WIDGET
+    _battery = new BatteryWidget(getbatteryConf(), config.theme.div, config.theme.background);
+    pages[PG_PLAYER]->addWidget(_battery);
+    #else
     _stationNum = new StationNumWidget(getstationNumConf(), config.theme.div, config.theme.background);
     pages[PG_PLAYER]->addWidget(_stationNum);
+    #endif
     _playMode   = new PlayModeWidget(getplayModeConf(), config.theme.div, config.theme.background);
     pages[PG_PLAYER]->addWidget(_playMode);
    #endif 
@@ -347,6 +420,7 @@ void Display::_apScreen() {
 }
 
 void Display::_start() {
+  Serial.printf("##DIAG#\t_start enter bootStep=%u ms=%lu\n", _bootStep, (unsigned long)millis());
   if(_boot) _pager->removePage(_boot);
   #ifdef USE_NEXTION
     nextion.wake();
@@ -357,6 +431,7 @@ void Display::_start() {
       nextion.apScreen();
     #endif
     _bootStep = 2;
+    Serial.printf("##DIAG#\t_start apScreen done ms=%lu\n", (unsigned long)millis());
     return;
   }
   #ifdef USE_NEXTION
@@ -504,8 +579,27 @@ if (newmode == _mode ||
   if (newmode == STATIONS) {
     _pager->setPage( pages[PG_PLAYLIST]);
     _plcurrent->setText("");
-    currentPlItem = config.lastStation();
+    /* 两级列表：currentPlItem 是"视图位置"而非电台号。
+       进入分类视图时把 lastStation 映射到该分类内的位置；
+       若该台不在本分类（或落空），落到第一台（跳过首行"返回"）。 */
+    uint16_t vpos = config.stationToView(config.lastStation());
+    if (vpos < 1 || vpos > config.viewLength()) {
+      vpos = (config.viewLength() > 1) ? 2 : 1;
+    }
+    currentPlItem = vpos;
     _drawPlaylist();
+  }
+  if (newmode == CATEGORIES) {
+    _pager->setPage( pages[PG_PLAYLIST]);
+    _plcurrent->setText("");
+    /* 高亮默认停在当前电台所属分类；未归类则停在"全部电台"(0) */
+    uint8_t c = config.categoryOfStation(config.lastStation());
+    catPlItem = (c == CAT_ALL) ? 0 : (uint8_t)(c + 1);
+    _drawCategories();
+    uint8_t t = config.store.stationsListReturnTime;
+    if (t < 2) t = 2;
+    if (t > 30) t = 30;
+    timekeeper.waitAndReturnPlayer(t);
   }
   
 }
@@ -523,6 +617,15 @@ void Display::_drawPlaylist() {
   if (stations_list_return_time > 30) stations_list_return_time = 30;
 
   timekeeper.waitAndReturnPlayer(stations_list_return_time);
+}
+
+void Display::_drawCategories() {
+  _plwidget->drawCategories(catPlItem);
+
+  uint8_t t = config.store.stationsListReturnTime;
+  if (t < 2) t = 2;
+  if (t > 30) t = 30;
+  timekeeper.waitAndReturnPlayer(t);
 }
 
 void Display::_drawNextStationNum(uint16_t num) {
@@ -623,7 +726,33 @@ void Display::loop() {
   }
   if(displayQueue==NULL || _locked) return;
 
+  battery.loop();
   _pager->loop();
+
+  #if BATTERY_WIDGET
+  /* 低电提示：首次跌破阈值时把第二行标题换成提示文字，8 秒后恢复原样；
+     此后靠左上角电池图标持续闪烁提醒。插上充电器电压回升则立即复位。 */
+  if (battery.low()) {
+    if (!_lowBattShown) {
+      _lowBattShown = true;
+      _lowBattAt = millis();
+      if (_title2 && (_mode == PLAYER || _mode == SCREENSAVER)) {
+        #if L10N_LANGUAGE == LANG_CN
+          _title2->setText(LANG::const_BattLow);
+        #else
+          _title2->setText("Low battery - please charge");
+        #endif
+      }
+    } else if (_lowBattAt && (int32_t)(millis() - _lowBattAt) > 8000) {
+      _lowBattAt = 0;
+      _title();
+    }
+  } else if (_lowBattShown) {
+    _lowBattShown = false;
+    _lowBattAt = 0;
+    _title();
+  }
+  #endif
 #ifdef USE_NEXTION
   nextion.loop();
 #endif
@@ -646,6 +775,7 @@ void Display::loop() {
         case NEWSTATION: _station(); break;
         case NEXTSTATION: _drawNextStationNum(request.payload); break;
         case DRAWPLAYLIST: _drawPlaylist(); break;
+        case DRAWCATEGORIES: _drawCategories(); break;
         case DRAWVOL: _volume(); break;
         case DBITRATE: {
           if(_mode==PLAYER){   // csak a lejátszás képernyőn frissíti a bitrateWidgetet
@@ -841,11 +971,27 @@ char *split(char *str, const char *delim) {
 }
 
 void Display::_title() {
-  // Ha üres a title, de a player fut, essünk vissza az állomásnévre
-  if (strlen(config.station.title) == 0 && player.isRunning()) {
-    strlcpy(config.station.title, config.station.name, sizeof(config.station.title));
+  /* 国内电台大多没有 ICY 元数据：此时 title 为空，或已被上面的代码退化成
+     电台名。标题行若照抄电台名，会和第一行重复，所以改用「直播中」占位。
+     只在已进入播放状态时生效；连接中/停止时仍走原来的显示逻辑。 */
+  if (player.status() == PLAYING &&
+      (strlen(config.station.title) == 0 ||
+       strcmp(config.station.title, config.station.name) == 0)) {
+    #if L10N_LANGUAGE == LANG_CN
+      _title1->setText(LANG::const_PlOnAir);
+    #else
+      _title1->setText("Live");
+    #endif
+    if (_title2) {
+      _title2->setText("");
+    }
+    if (player_on_track_change) {
+      player_on_track_change();
+    }
+    pm.on_track_change();
+    return;
   }
-  
+
   if (strlen(config.station.title) > 0) {
     char tmpbuf[strlen(config.station.title) + 1];
     strlcpy(tmpbuf, config.station.title, sizeof(tmpbuf));
@@ -1090,6 +1236,7 @@ void Display::_rebuildUI() {
   _title1    = new ScrollWidget();
   _plcurrent = new ScrollWidget();
   _title2    = nullptr;
+  _battery   = nullptr;
   _speechWidget = nullptr;
   _blfadeWidget = nullptr;
   _lstripWidget = nullptr;
@@ -1099,6 +1246,7 @@ void Display::_rebuildUI() {
     case PLAYER:     _pager->setPage(pages[PG_PLAYER]);     break;
     case SCREENSAVER:_pager->setPage(pages[PG_SCREENSAVER]);break;
     case STATIONS:   _pager->setPage(pages[PG_PLAYLIST]);   break;
+    case CATEGORIES: _pager->setPage(pages[PG_PLAYLIST]);   break;
     case VOL:
     case LOST:
     case UPDATING:

@@ -14,11 +14,24 @@
 #ifdef USE_SD
 #include "sdmanager.h"
 #endif
+#ifdef MQTT_ROOT_TOPIC
+#include "mqtt.h"   /* setDspOn() 末尾要把开关状态回读给 HA */
+#endif
 #ifdef USE_NEXTION
 #include "../displays/nextion.h"
 #endif
 #include <cstddef>
 #include "driver/rtc_io.h"
+
+/* 汉字支持: 串流标题/电台名的字符编码自动归一化 (UTF-8 / GBK)
+   国内电台多以 GBK 发送 ICY metadata, 若按 UTF-8 交给字库会查不到字。
+   在这里统一转成 UTF-8, 显示层就只面对一种编码。 */
+#if DSP_MODEL!=DSP_DUMMY && !defined(DSP_LCD)
+  #define CFG_CN_ENABLE 1
+  #include "../displays/fonts/cn/cn_gbkconv.h"
+#else
+  #define CFG_CN_ENABLE 0
+#endif
 
 #if DSP_MODEL==DSP_DUMMY
 #define DUMMYDISPLAY
@@ -113,6 +126,11 @@ if (store.playlistSource > PL_SRC_DLNA)
 if (store.lastPlayedSource > PL_SRC_DLNA)
     store.lastPlayedSource = PL_SRC_WEB;
 
+/* 旧固件/旧 HA 配置曾把 0..254 的值写进 EEPROM，开机直接读出来就会显示
+   「254%」。这里做一次迁移限幅，下次 saveVolume 时自然写回正确值。 */
+if (store.volume > 100)
+    store.volume = 100;
+
 #ifdef USE_DLNA
     // Restore the playlist that actually played last. playlistSource may be
     // changed temporarily while browsing DLNA and is therefore not authoritative.
@@ -137,6 +155,7 @@ if (store.lastPlayedSource > PL_SRC_DLNA)
   }
 #endif
   BOOTLOG("CONFIG_VERSION\t%d", store.version);
+  Serial.println("##DIAG#\tA:after CONFIG_VERSION");
 
   store.play_mode = store.play_mode & 0b11;
 //DLNA modplus
@@ -146,10 +165,12 @@ if (store.lastPlayedSource > PL_SRC_DLNA)
 #endif
 //DLNA modplus
   _initHW();
+  Serial.println("##DIAG#\tB:after _initHW");
   if (!SPIFFS.begin(true)) {
     Serial.println("##[ERROR]#\tSPIFFS Mount Failed");
     return;
   }
+  Serial.println("##DIAG#\tC:after SPIFFS.begin");
   BOOTLOG("SPIFFS mounted");
   emptyFS = _isFSempty();
   if(emptyFS) BOOTLOG("SPIFFS is empty!");
@@ -209,6 +230,15 @@ void Config::_setupVersion(){
       saveValue(&store.lsSsEnabled,  (uint8_t)1);
       saveValue(&store.lsModel,      (uint8_t)0);
       saveValue(&store.lsBrightness, (uint8_t)30);
+      break;
+    case 13:
+      /* v14: 天气源由 OpenWeatherMap 改为和风天气, 新增专属 API Host 字段。
+         该字段追加在结构末尾, 旧配置读出来是残留字节, 必须清空。 */
+      saveValue(store.weatherhost, "", WEATHERHOST_LENGTH);
+      break;
+    case 14:
+      /* v15: 空气质量开关, 默认开启 */
+      saveValue(&store.showaqi, (uint8_t)1);
       break;
   }
   currentVersion++;
@@ -752,6 +782,14 @@ void Config::setWeatherKey(const char *val){
   display.putRequest(NEWMODE, CLEAR);
   display.putRequest(NEWMODE, PLAYER);
 }
+void Config::setWeatherHost(const char *val){
+  saveValue(store.weatherhost, val, WEATHERHOST_LENGTH);
+  timekeeper.forceWeather = true;   // 换 Host 后立即重取一次
+}
+void Config::setShowAqi(bool val){
+  saveValue(&store.showaqi, (uint8_t)(val ? 1 : 0));
+  timekeeper.forceWeather = true;   // 开关切换后立即重取一次
+}
 
 #if IR_PIN != 255
 void Config::setIrBtn(int val) {
@@ -826,6 +864,8 @@ void Config::resetSystem(const char *val, uint8_t clientId){
     saveValue(store.weatherlat, "55.7512", 10, false);
     saveValue(store.weatherlon, "37.6184", 10, false);
     saveValue(store.weatherkey, "", WEATHERKEY_LENGTH);
+    saveValue(store.weatherhost, "", WEATHERHOST_LENGTH);
+    saveValue(&store.showaqi, (uint8_t)1);
     saveValue(&store.weatherSyncInterval, (uint16_t)30);
     //network.trueWeather=false;
     display.putRequest(NEWMODE, CLEAR); display.putRequest(NEWMODE, PLAYER);
@@ -979,6 +1019,8 @@ void Config::setDefaults() {
   strlcpy(store.weatherlat,"47.1109", 10);
   strlcpy(store.weatherlon,"18.5773", 10);
   strlcpy(store.weatherkey,"", WEATHERKEY_LENGTH);
+  strlcpy(store.weatherhost,"", WEATHERHOST_LENGTH);
+  store.showaqi = 1;
   store.grndHeight = 0;
   store.pressureSlope_x1000 = 120;
   store._reserved = 0;
@@ -1120,6 +1162,9 @@ void Config::saveVolume(){
 }
 
 uint8_t Config::setVolume(uint8_t val) {
+  /* 最后一道防线：所有写入路径（PR_VOL / telnet / MQTT / HTTP）最终都落到这里。
+     越界值会让屏幕显示「254%」，所以在这里硬限幅，不依赖调用方。 */
+  if (val > 100) val = 100;
   store.volume = val;
   display.putRequest(DRAWVOL);
   netserver.requestOnChange(VOLUME, 0);
@@ -1173,7 +1218,15 @@ uint8_t Config::setLastSSID(uint8_t val) {
 void Config::setTitle(const char* title) {
   vuRefLevel = 0;
   memset(config.station.title, 0, BUFLEN);
+#if CFG_CN_ENABLE
+  /* GBK → UTF-8 归一化。GBK 双字节转 UTF-8 三字节, 需要临时缓冲;
+     标题本来就会按 BUFLEN 截断, 所以 2×BUFLEN 足够。 */
+  char _cnbuf[BUFLEN * 2];
+  cnConvToUtf8(title, _cnbuf, sizeof(_cnbuf));
+  strlcpy(config.station.title, _cnbuf, BUFLEN);
+#else
   strlcpy(config.station.title, title, BUFLEN);
+#endif
   u8fix(config.station.title);
   netserver.requestOnChange(TITLE, 0);
   netserver.loop();
@@ -1182,7 +1235,13 @@ void Config::setTitle(const char* title) {
 
 void Config::setStation(const char* station) {
   memset(config.station.name, 0, BUFLEN);
+#if CFG_CN_ENABLE
+  char _cnbuf[BUFLEN * 2];
+  cnConvToUtf8(station, _cnbuf, sizeof(_cnbuf));
+  strlcpy(config.station.name, _cnbuf, BUFLEN);
+#else
   strlcpy(config.station.name, station, BUFLEN);
+#endif
   u8fix(config.station.title);
 }
 
@@ -1201,7 +1260,201 @@ void Config::indexPlaylist() {
   }
   index.close();
   playlist.close();
+  buildCategories();   /* 索引重建后同步分类表，供两级列表使用 */
 }
+
+/* ---------------- 两级列表：分类 ---------------- */
+
+/* 电台列表首行的"返回分类"标签。不走 locale 表：新增条目需同步 10 个
+   语言头文件，而这里只有一个短标签，按编译语言二分即可。 */
+#if L10N_LANGUAGE == LANG_CN
+  #define CAT_BACK_LABEL  "< 返回"
+#else
+  #define CAT_BACK_LABEL  "< BACK"
+#endif
+
+/* 从整行里取第 4 个制表符字段。没有第 4 列 → 空串。
+   注意第 3 列是 ovol（音量偏移），必须跳过它才是分类。 */
+static void parseCategoryField(const char* line, char* out, size_t outLen) {
+  out[0] = '\0';
+  if (!line) return;
+  const char* p = line;
+  for (uint8_t tab = 0; tab < 3; tab++) {
+    p = strchr(p, '\t');
+    if (!p) return;          /* 列数不足 4 → 无分类 */
+    p++;
+  }
+  size_t n = 0;
+  while (p[n] && p[n] != '\t' && p[n] != '\r' && p[n] != '\n' && n < outLen - 1) {
+    out[n] = p[n];
+    n++;
+  }
+  out[n] = '\0';
+  /* 去首尾空格 */
+  while (n > 0 && (out[n - 1] == ' ')) out[--n] = '\0';
+  char* s = out;
+  while (*s == ' ') s++;
+  if (s != out) memmove(out, s, strlen(s) + 1);
+}
+
+void Config::buildCategories() {
+  if (_catOf) { free(_catOf); _catOf = nullptr; }
+  _catOfLen = 0;
+  _catTotal = 0;
+  memset(_catCount, 0, sizeof(_catCount));
+  for (uint8_t i = 0; i < CAT_MAX; i++) _catName[i][0] = '\0';
+  _viewCat = CAT_ALL;
+
+  uint16_t total = playlistLength();
+  if (total == 0) return;
+
+  File pl = SPIFFS.open(PLAYLIST_PATH, "r");
+  if (!pl) return;
+
+  _catOf = (uint8_t*)malloc(total);
+  if (!_catOf) { pl.close(); return; }
+  memset(_catOf, 0xFF, total);
+  _catOfLen = total;
+
+  char cat[CAT_NAME_LEN];
+  char nm[BUFLEN];
+  int  ov = 0;
+  uint16_t i = 0;
+  while (pl.available() && i < total) {
+    String line = pl.readStringUntil('\n');
+    if (!parseCSV(line.c_str(), nm, tmpBuf2, ov)) continue;   /* 非法行不计入，与索引一致 */
+    parseCategoryField(line.c_str(), cat, sizeof(cat));
+    if (cat[0] == '\0') strlcpy(cat, CAT_DEFAULT, sizeof(cat));
+
+    int id = -1;
+    for (uint8_t c = 0; c < _catTotal; c++) {
+      if (strcmp(_catName[c], cat) == 0) { id = c; break; }
+    }
+    if (id < 0) {
+      if (_catTotal < CAT_MAX) {
+        id = (int)_catTotal++;
+        strlcpy(_catName[id], cat, CAT_NAME_LEN);
+      } else {
+        continue;                 /* 分类数超限：该条不归类 */
+      }
+    }
+    _catOf[i] = (uint8_t)id;
+    _catCount[id]++;
+    i++;
+  }
+  pl.close();
+  _sortCategories();
+}
+
+/* 固定展示顺序：央广 → 地方台 → 音乐 → 外语/国际 → 网络电台 → 其他；
+   未知分类排在其后。重排后需要把 _catOf 里的 id 一并重映射。 */
+void Config::_sortCategories() {
+  static const char* pref[] = { "央广·国家台", "电视伴音", "地方广播", "音乐台",
+                                "外语电台", "网络特色", "其他" };
+  const uint8_t prefN = sizeof(pref) / sizeof(pref[0]);
+  if (_catTotal < 2) return;
+
+  auto rankOf = [&](const char* n) -> uint8_t {
+    for (uint8_t i = 0; i < prefN; i++) if (strcmp(n, pref[i]) == 0) return i;
+    return prefN;
+  };
+
+  uint8_t  order[CAT_MAX];
+  uint8_t  idmap[CAT_MAX];
+  char     nbuf[CAT_MAX][CAT_NAME_LEN];
+  uint16_t cbuf[CAT_MAX];
+  for (uint8_t i = 0; i < _catTotal; i++) order[i] = i;
+
+  /* 稳定排序：rank 小的在前，同 rank 保持原序 */
+  for (uint8_t i = 1; i < _catTotal; i++) {
+    uint8_t key = order[i];
+    uint8_t kr  = rankOf(_catName[key]);
+    int8_t j = (int8_t)i - 1;
+    while (j >= 0 && rankOf(_catName[order[j]]) > kr) { order[j + 1] = order[j]; j--; }
+    order[j + 1] = key;
+  }
+
+  for (uint8_t neu = 0; neu < _catTotal; neu++) {
+    uint8_t alt = order[neu];
+    idmap[alt] = neu;
+    strlcpy(nbuf[neu], _catName[alt], CAT_NAME_LEN);
+    cbuf[neu] = _catCount[alt];
+  }
+  for (uint8_t i = 0; i < _catTotal; i++) {
+    strlcpy(_catName[i], nbuf[i], CAT_NAME_LEN);
+    _catCount[i] = cbuf[i];
+  }
+  for (uint16_t s = 0; s < _catOfLen; s++) {
+    if (_catOf[s] != 0xFF) _catOf[s] = idmap[_catOf[s]];
+  }
+}
+
+uint16_t Config::viewLength() {
+  if (!viewFiltered()) return playlistLength();
+  return (uint16_t)(1 + _catCount[_viewCat]);   /* 首行为"返回" */
+}
+
+uint16_t Config::viewToStation(uint16_t pos) {
+  uint16_t len = viewLength();
+  if (pos < 1 || pos > len) return 0;
+  if (!viewFiltered()) return pos;
+  if (pos == 1) return 0;                       /* 返回行 */
+  uint16_t need = pos - 1;                      /* 分类内第几个（1 基） */
+  for (uint16_t s = 0; s < _catOfLen; s++) {
+    if (_catOf[s] == _viewCat) {
+      if (--need == 0) return (uint16_t)(s + 1);
+    }
+  }
+  return 0;
+}
+
+uint16_t Config::stationToView(uint16_t st) {
+  if (st < 1 || st > _catOfLen) return 0;
+  if (!viewFiltered()) return st;
+  if (_catOf[st - 1] != _viewCat) return 0;
+  uint16_t pos = 1;                             /* 跳过返回行 */
+  for (uint16_t s = 0; s < st - 1; s++) {
+    if (_catOf[s] == _viewCat) pos++;
+  }
+  return pos + 1;
+}
+
+bool Config::viewLine(uint16_t pos, char* name, size_t nameLen) {
+  if (!name || nameLen == 0) return false;
+  uint16_t st = viewToStation(pos);
+  if (st == 0) {
+    if (viewFiltered() && pos == 1) {           /* 返回行 */
+      strlcpy(name, CAT_BACK_LABEL, nameLen);
+      return true;
+    }
+    return false;
+  }
+  File index = SDPLFS()->open(REAL_INDEX, "r");
+  if (!index) return false;
+  index.seek((uint32_t)(st - 1) * 4, SeekSet);
+  uint32_t addr = 0;
+  if (index.readBytes((char*)&addr, 4) != 4) { index.close(); return false; }
+  index.close();
+
+  File pl = SDPLFS()->open(REAL_PLAYL, "r");
+  if (!pl) return false;
+  pl.seek(addr, SeekSet);
+  String line = pl.readStringUntil('\n');
+  pl.close();
+  int tabIdx = line.indexOf('\t');
+  if (tabIdx > 0) line = line.substring(0, tabIdx);
+  line.trim();
+  if (line.length() == 0) return false;
+  if (store.numplaylist) {
+    char nb[BUFLEN];
+    snprintf(nb, sizeof(nb), "%u %s", (unsigned)st, line.c_str());  /* 用全局电台号，与其它入口一致 */
+    strlcpy(name, nb, nameLen);
+  } else {
+    strlcpy(name, line.c_str(), nameLen);
+  }
+  return true;
+}
+
 //DLNA mod
 #ifdef USE_DLNA
 void Config::indexDLNAPlaylist() {
@@ -1264,6 +1517,7 @@ void Config::indexDLNAPlaylist() {
 void Config::initPlaylist() {
   //store.countStation = 0;
   if (!SPIFFS.exists(INDEX_PATH)) indexPlaylist();
+  else if (_catOf == nullptr) buildCategories();   /* 索引已存在时单独建分类表 */
 
   /*if (SPIFFS.exists(INDEX_PATH)) {
     File index = SPIFFS.open(INDEX_PATH, "r");
@@ -1551,6 +1805,11 @@ void Config::setDspOn(bool dspon, bool saveval){
   analogWrite(BRIGHTNESS_PIN, map(store.brightness, 0, 100, 0, 255));
 #endif
   }
+#ifdef MQTT_ROOT_TOPIC
+  /* 让 HA 的电源开关立即回读。只在 saveval 为真（用户真正开关机）时发,
+     屏保唤醒/熄屏那条路径 saveval=false, 否则每亮一次屏就刷一遍 broker。 */
+  if(saveval) mqttPublishStatus();
+#endif
 }
 
 void Config::doSleep() {

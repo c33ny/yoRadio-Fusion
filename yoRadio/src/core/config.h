@@ -15,6 +15,15 @@
   #define BUFLEN            170
 #endif
 #define PLAYLIST_PATH     "/data/playlist.csv"
+
+/* ---------- 电台分类（playlist 第 4 列） ----------
+   分类不做成独立文件：playlist.csv 第 4 列本来就被前端当作 genre 使用,
+   旧固件完全忽略该列, 因此新增分类对老表/老固件都是向后兼容的。
+   内存占用: _catOf 每条目 1 字节(314 条约 314B), 分类名 12×24B。 */
+#define CAT_MAX           12
+#define CAT_NAME_LEN      24
+#define CAT_ALL           0xFF   // 视图 = 全部电台
+#define CAT_DEFAULT       "其他"
 #define SSIDS_PATH        "/data/wifi.csv"
 #define IR_CSV_PATH       "/data/ircodes.csv"
 #define TMP_PATH          "/data/tmpfile.txt"
@@ -42,13 +51,16 @@
 
 #define MAX_PLAY_MODE   1
 #define WEATHERKEY_LENGTH 58
+/* 和风天气专属 API Host, 形如 h2a9cf3mhs.xy.qweatherapi.com
+   公共域名 devapi.qweather.com 已于 2026-01-01 停服, api.qweather.com 于 2026-06-01 停服 */
+#define WEATHERHOST_LENGTH 48
 #define MDNS_LENGTH 24
 
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
   #define ESP_ARDUINO_3 1
 #endif
 
-#define CONFIG_VERSION  13
+#define CONFIG_VERSION  15
 
 enum playMode_e : uint8_t {  //DLNA mod
   PM_WEB    = 0,
@@ -68,6 +80,17 @@ extern QueueHandle_t irQueue;
 void u8fix(char *src);
 
 void checkAllTasksStack();
+
+/* 音量刻度归一。
+   本机音量是 0..100 的百分比；外部控制端（HA 旧配置、上一版 MQTT 桥、
+   部分 telnet 客户端）按 0..255 满量程发整数。>100 的值必须按 255 满量程
+   折算，否则 254 会被原样写进 store.volume，屏幕上显示「254%」。 */
+inline uint8_t volNormalize(int v) {
+  if (v <= 0)   return 0;
+  if (v <= 100) return (uint8_t)v;
+  if (v >= 255) return 100;
+  return (uint8_t)((v * 100 + 127) / 255);   // 四舍五入
+}
 
 struct theme_t {
   uint16_t background;
@@ -238,6 +261,10 @@ struct config_t
   uint8_t   lsSsEnabled;     // screensaver alatt is fusson: 0=off, 1=on
   uint8_t   lsModel;         // 0=VU (default), további modellek később
   uint8_t   lsBrightness;    // 0..100 (%)
+  /* 和风天气专属 API Host (v14 新增, 追加在结构末尾以免影响既有字段偏移) */
+  char      weatherhost[WEATHERHOST_LENGTH];
+  /* v15: 空气质量开关（默认开） */
+  uint8_t   showaqi;
 };
 
 #if IR_PIN != 255
@@ -359,6 +386,22 @@ class Config {
     void changeMode(int newmode=-1);
     void toggleMode(); //DLNA mod
     uint16_t playlistLength();
+
+    /* ---- 分类 / 两级列表 ---- */
+    void     buildCategories();
+    uint8_t  catTotal() const { return _catTotal; }
+    uint16_t catCountAt(uint8_t i) const { return (i < _catTotal) ? _catCount[i] : 0; }
+    const char* catNameAt(uint8_t i) const { return (i < _catTotal) ? _catName[i] : ""; }
+    void     setViewCat(uint8_t c) { _viewCat = (c < _catTotal) ? c : CAT_ALL; }
+    uint8_t  viewCat() const { return _viewCat; }
+    bool     viewFiltered() const { return _viewCat != CAT_ALL; }
+    uint8_t  categoryOfStation(uint16_t st) const {
+      return (st >= 1 && st <= _catOfLen) ? _catOf[st - 1] : CAT_ALL;   /* CAT_ALL = 未归类 */
+    }
+    uint16_t viewLength();                      /* 当前视图条目数（过滤时含首行"返回"） */
+    uint16_t viewToStation(uint16_t pos);       /* 视图位置(1基) → 电台号(1基)；0 = 返回行 */
+    uint16_t stationToView(uint16_t st);        /* 电台号(1基) → 视图位置；0 = 不在当前视图 */
+    bool     viewLine(uint16_t pos, char* name, size_t nameLen);
     uint16_t lastStation(){
 #ifdef USE_SD
       if (getMode() == PM_SDCARD) return store.lastSdStation;
@@ -406,6 +449,8 @@ class Config {
     void setSntpOne(const char *val);
     void setShowweather(bool val);
     void setWeatherKey(const char *val);
+    void setWeatherHost(const char *val);
+    void setShowAqi(bool val);
     void setSDpos(uint32_t val);
 #if IR_PIN!=255
     void setIrBtn(int val);
@@ -459,6 +504,14 @@ class Config {
     void _setupVersion();
     void _initHW();
     bool _isFSempty();
+    /* 分类表：_catOf[i] = 第 i 个电台的分类 id；0xFF = 未归类 */
+    uint8_t* _catOf        = nullptr;
+    uint16_t _catOfLen     = 0;
+    uint8_t  _catTotal     = 0;
+    uint16_t _catCount[CAT_MAX] = {0};
+    char     _catName[CAT_MAX][CAT_NAME_LEN] = {{0}};
+    uint8_t  _viewCat      = CAT_ALL;
+    void     _sortCategories();
     uint16_t _randomStation(){
       randomSeed(esp_random() ^ millis());
       uint16_t station = random(1, store.countStation);

@@ -149,10 +149,10 @@ const char        apSettFmt[]    PROGMEM = "SETTINGS PAGE ON: HTTP://%s/";
 #if EXT_WEATHER
   #ifdef IMPERIALUNIT
   const char weatherFmtLong[] PROGMEM =
-    "%s, %.1f°F · feels like: %.1f\011F · pressure: %.2f inHg · humidity: %d%% · wind: %.1f mph [%s]";
+    "%s, %.1f°F · feels like: %.1f°F · pressure: %.2f inHg · humidity: %d%% · wind: %.1f mph [%s]";
   #else
   const char weatherFmtLong[] PROGMEM =
-    "%s, %.1f°C · feels like: %.1f\011C · pressure: %d hPa · humidity: %d%% · wind: %.1f km/h [%s]";
+    "%s, %.1f°C · feels like: %.1f°C · pressure: %d hPa · humidity: %d%% · wind: %.1f km/h [%s]";
   #endif
 #else
    #ifdef IMPERIALUNIT

@@ -126,6 +126,10 @@ static void dlna_worker_task(void* ) {
         continue;
       }
 
+      // Fájlverzió növelése BUILD után is (korábban csak APPEND-nél történt,
+      // így a /dlna/status playlistVer mezője build után 0 maradt).
+      bumpPlaylistVer();
+
       config.sdResumePos = 0;
       config.resumeAfterModeChange = false;
 

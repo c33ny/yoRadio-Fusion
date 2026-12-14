@@ -479,7 +479,7 @@ AsyncWebSocketClient::AsyncWebSocketClient(AsyncWebServerRequest *request, Async
   _status = WS_CONNECTED;
   _pstate = 0;
   _lastMessageTime = millis();
-  _keepAlivePeriod = 0;
+  _keepAlivePeriod = (uint32_t)_server->keepAlivePeriod() * 1000;
   _client->setRxTimeout(0);
   _client->onError([](void *r, AsyncClient* c, int8_t error){ (void)c; ((AsyncWebSocketClient*)(r))->_onError(error); }, this);
   _client->onAck([](void *r, AsyncClient* c, size_t len, uint32_t time){ (void)c; ((AsyncWebSocketClient*)(r))->_onAck(len, time); }, this);
@@ -857,9 +857,17 @@ AsyncWebSocket::AsyncWebSocket(const String& url)
   ,_clients(LinkedList<AsyncWebSocketClient *>([](AsyncWebSocketClient *c){ delete c; }))
   ,_cNextId(1)
   ,_enabled(true)
+  ,_wsKeepAlive(0)
   ,_buffers(LinkedList<AsyncWebSocketMessageBuffer *>([](AsyncWebSocketMessageBuffer *b){ delete b; }))
 {
   _eventHandler = NULL;
+}
+
+void AsyncWebSocket::keepAlivePeriod(uint16_t seconds){
+  _wsKeepAlive = seconds;
+  for(const auto& c: _clients){
+    c->keepAlivePeriod(seconds);
+  }
 }
 
 AsyncWebSocket::~AsyncWebSocket(){}

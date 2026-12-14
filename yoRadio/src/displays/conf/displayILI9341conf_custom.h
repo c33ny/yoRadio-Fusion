@@ -72,6 +72,12 @@ inline StationNumConfig getstationNumConf() {
   return {{ 4, 8, 0, WA_LEFT }, 38 };
 }
 
+/* 电池电量 WIDGET：x=2 起、总宽 44（见 widgets.cpp 常量），右边界 46，
+   正好抵住 meta 行文本区起点，不侵入标题排版。启用后替换站号。 */
+inline WidgetConfig getbatteryConf() {
+  return { 2, 8, 0, WA_LEFT };
+}
+
 /* LEJÁTSZÁS MÓD WIDGET */
 inline PlayModeConfig getplayModeConf() {
   return {{ DSP_WIDTH - 4 - 38, 8, 6, WA_LEFT }, 38 };

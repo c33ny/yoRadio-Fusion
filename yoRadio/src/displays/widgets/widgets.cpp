@@ -7,72 +7,82 @@
 #endif
 #include "../dspcore.h"
 #include "../fonts/clockfont_api.h"
-#include "../fonts/iconsweather.h"
-#include "../fonts/iconsweather_mono.h"
+#include "../fonts/qw_icons.h"
 #include "Arduino.h"
 #include "widgets.h"
 #include "../../core/player.h"    //  for VU widget
 #include "../../core/network.h"   //  for Clock widget
 #include "../fonts/yo_freefonts.h"   //  FreeSans proporcionális fontok
 #include "../../core/config.h"
+#include "../../core/battery.h"
 #include "../tools/l10n.h"
 #include "../tools/psframebuffer.h"
 #include <math.h> 
 
 namespace {
 
-enum WeatherIconId {
-  WI_01D, WI_01N, WI_02D, WI_02N, WI_03, WI_04D, WI_04N,
-  WI_09D, WI_09N, WI_10D, WI_10N, WI_11, WI_13D, WI_13N, WI_50D, WI_50N,
-  WI_UNKNOWN
-};
+/* ── 和风天气彩色图标 ────────────────────────────────────────────────────────
+   数据源：qw_icons.c（调色板 + RLE，70 个和风官方图标，约 27 KB）。
+   解码流程：RLE → 64x64 索引图 → 查调色板得 RGB565。
+   drawRGBBitmap 不支持 alpha，透明像素必须用主题背景色填实。 */
 
-static WeatherIconId iconIdFromCode(const char* code) {
-  if (!code || !*code) return WI_UNKNOWN;
+static uint8_t  s_qwIdx[WX_ICON_W * WX_ICON_H];   // 4 KB 索引缓冲
+static uint16_t s_qwPix[WX_ICON_W * WX_ICON_H];   // 8 KB 像素缓冲
 
-  if      (strstr(code, "01d")) return WI_01D;
-  else if (strstr(code, "01n")) return WI_01N;
-  else if (strstr(code, "02d")) return WI_02D;
-  else if (strstr(code, "02n")) return WI_02N;
-  else if (strstr(code, "03d") || strstr(code, "03n")) return WI_03;
-  else if (strstr(code, "04d")) return WI_04D;
-  else if (strstr(code, "04n")) return WI_04N;
-  else if (strstr(code, "09d")) return WI_09D;
-  else if (strstr(code, "09n")) return WI_09N;
-  else if (strstr(code, "10d")) return WI_10D;
-  else if (strstr(code, "10n")) return WI_10N;
-  else if (strstr(code, "11d") || strstr(code, "11n")) return WI_11;
-  else if (strstr(code, "13d")) return WI_13D;
-  else if (strstr(code, "13n")) return WI_13N;
-  else if (strstr(code, "50d")) return WI_50D;
-  else if (strstr(code, "50n")) return WI_50N;
+/* 和风 API 的 3 位 icon 码 → 图标索引（wx_codes 升序，二分查找）。
+   未知码按大类回退，避免把雨天画成晴天。 */
+static uint16_t qwIconIndexFromCode(uint16_t code) {
+  uint8_t lo = 0, hi = wx_icons_count;
+  while (lo < hi) {
+    uint8_t mid = (uint8_t)((lo + hi) / 2);
+    if (wx_codes[mid] < code) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo < wx_icons_count && wx_codes[lo] == code) return lo;
 
-  return WI_UNKNOWN;
+  if (code >= 300 && code < 400) code = 305;        // 雨
+  else if (code >= 400 && code < 500) code = 402;   // 雪
+  else if (code >= 500 && code < 600) code = 501;   // 雾 / 霾 / 沙尘
+  else code = 100;                                  // 其它 → 晴
+
+  lo = 0; hi = wx_icons_count;
+  while (lo < hi) {
+    uint8_t mid = (uint8_t)((lo + hi) / 2);
+    if (wx_codes[mid] < code) lo = mid + 1;
+    else hi = mid;
+  }
+  return (lo < wx_icons_count && wx_codes[lo] == code) ? lo : 0;
 }
 
-struct IconSet {
-  const uint16_t* icons[WI_UNKNOWN];  // WI_UNKNOWN-ig (tehát 16 db)
-  const uint16_t* fallback;
-  uint16_t w;
-  uint16_t h;
-};
+/* 解码指定 icon 码到 s_qwPix；返回 64x64 RGB565 缓冲，失败返回 nullptr */
+static const uint16_t* qwIconDecode(const char* code, uint16_t bgcolor) {
+  if (!code || !*code) return nullptr;
+  uint16_t c = (uint16_t)atoi(code);
+  if (c < 100) c = 100;                              // 旧 OWM 字符串码等一律按晴处理
 
-static const IconSet ICONSET_CLASSIC = {
-  { img_01d, img_01n, img_02d, img_02n, img_03, img_04d, img_04n,
-    img_09d, img_09n, img_10d, img_10n, img_11, img_13d, img_13n, img_50d, img_50n },
-  eradio,
-  64, 64
-};
+  const wx_icon_dsc_t* d = &wx_icons[qwIconIndexFromCode(c)];
 
-static const IconSet ICONSET_MONO = {
-  { mono__01d, mono__01n, mono__02d, mono__02n, mono__03, mono__04d, mono__04n,
-    mono__09d, mono__09n, mono__10d, mono__10n, mono__11, mono__13d, mono__13n, mono__50d, mono__50n },
-  mono_eradio,
-  64, 64
-};
+  uint32_t pos = 0;
+  const uint8_t* p = d->rle;
+  const uint8_t* end = d->rle + d->rle_len;
+  while (p + 1 < end && pos < sizeof(s_qwIdx)) {
+    uint8_t cnt = p[0], idx = p[1];
+    p += 2;
+    if (cnt == 0) break;
+    uint32_t room = sizeof(s_qwIdx) - pos;
+    if ((uint32_t)cnt > room) cnt = (uint8_t)room;
+    memset(&s_qwIdx[pos], idx, cnt);
+    pos += cnt;
+  }
+  if (pos < sizeof(s_qwIdx)) memset(&s_qwIdx[pos], 0, sizeof(s_qwIdx) - pos);
 
-static const IconSet& currentIconSet() {
-  return (config.store.weatherIconSet == 1) ? ICONSET_MONO : ICONSET_CLASSIC;
+  const uint32_t total = (uint32_t)WX_ICON_W * WX_ICON_H;
+  for (uint32_t i = 0; i < total; i++) {
+    uint8_t idx = s_qwIdx[i];
+    uint16_t col = (idx < d->pal_len) ? d->pal[idx] : 0x0000;
+    s_qwPix[i] = (idx == 0 || col == 0x0000) ? bgcolor : col;
+  }
+  return s_qwPix;
 }
 
 } // namespace
@@ -92,7 +102,40 @@ static void formatDateCustom(char* out, size_t outlen, const tm& t, uint8_t fmt)
   _pad2(m2, t.tm_mon + 1);
   int y = t.tm_year + 1900;
 
-#if L10N_LANGUAGE == HU
+#if L10N_LANGUAGE == LANG_CN
+  /* 中文日期：本地化的顺序是「年→月→日→星期」，不能套欧洲的 d.m.y。
+     注意本函数的 textsize 是 5 → DejaVuSans11（行高 18px），
+     汉字按行高分档落到 cn12 小字档，所以「年月日」三个字只占 36px。
+     最长的 case 3：「2025年9月16日 星期三」约 121px，
+     日期控件 maxWidth 是 220px，余量充足。
+     中文直接用数字加「年月日」，不需要 LANG::mnths 的「9月」字符串。 */
+  (void)month;
+  /* 中文习惯里"完整的日期"必定带星期, 所以默认档(0/1)也把星期带上,
+     不再区分"短格式/长格式" —— 否则 store.dateFormat 默认值 1
+     会让屏上永远看不到星期。 */
+  switch (fmt) {
+    case 1: // 2025年9月16日 星期二
+      snprintf(out, outlen, "%d年%d月%d日 %s", y, t.tm_mon + 1, t.tm_mday, dow);
+      break;
+
+    case 2: // 星期三 2025年9月16日
+      snprintf(out, outlen, "%s %d年%d月%d日", dow, y, t.tm_mon + 1, t.tm_mday);
+      break;
+
+    case 3: // 2025年9月16日 星期三
+      snprintf(out, outlen, "%d年%d月%d日 %s", y, t.tm_mon + 1, t.tm_mday, dow);
+      break;
+
+    case 4: // 9月16日 星期三
+      snprintf(out, outlen, "%d月%d日 %s", t.tm_mon + 1, t.tm_mday, dow);
+      break;
+
+    default: // 2025年9月16日 星期二
+      snprintf(out, outlen, "%d年%d月%d日 %s", y, t.tm_mon + 1, t.tm_mday, dow);
+      break;
+  }
+
+#elif L10N_LANGUAGE == HU
   // Hungarian
   switch (fmt) {
     case 1: // 2025. szeptember 16.  
@@ -390,6 +433,10 @@ uint16_t ScrollWidget::_winLeft(bool fb) const {
 
 /* ── ScrollWidget pixel-szélesség mérés ──────────────────────────────────── */
 uint16_t ScrollWidget::_pixelTextWidth(const char* txt) {
+#if YO_CN_ENABLE
+  /* 宽度与绘制必须同档, 否则跑马灯的滚动周期会和实际字宽对不上 */
+  CnSizeGuard _cnGuard(_cnPx);
+#endif
 #ifndef DSP_LCD
   if (_gfxFont) return yoStringWidth(_gfxFont, txt);
 #endif
@@ -560,6 +607,10 @@ void ScrollWidget::_clear(){
 
 void ScrollWidget::_draw() {
   if (!_active || _locked) return;
+#if YO_CN_ENABLE
+  /* 本控件在绘制期间强制使用的汉字档位 (0 = 不干预) */
+  CnSizeGuard _cnGuard(_cnPx);
+#endif
   _setTextParams();
 
   const uint16_t wl  = _winLeft(false);
@@ -2031,39 +2082,63 @@ void PlayListWidget::_loadPlaylistPage(int pageIndex, int itemsPerPage) {
   for (int i = 0; i < MAX_PL_PAGE_ITEMS; i++)
       _plCache[i] = "";
 
-  if (config.playlistLength() == 0) return;
-
-  File playlist = config.SDPLFS()->open(REAL_PLAYL, "r");
-  File index    = config.SDPLFS()->open(REAL_INDEX, "r");
-  if (!playlist || !index) return;
+  /* 两级列表：条目一律经 config.viewLine() 取，位置→电台号的映射
+     （分类过滤 + 首行"返回"）由 Config 负责，控件不再直接按原始索引取行。 */
+  uint16_t vlen = config.viewLength();
+  if (vlen == 0) return;
 
   int startIdx = pageIndex * itemsPerPage;
 
   for (int i = 0; i < itemsPerPage; i++) {
-
-    int globalIdx = startIdx + i;
-    if (globalIdx >= config.playlistLength()) break;
-
-    index.seek(globalIdx * 4, SeekSet);
-
-    uint32_t posAddr;
-    if (index.readBytes((char*)&posAddr, 4) != 4) break;
-
-    playlist.seek(posAddr, SeekSet);
-
-    String line = playlist.readStringUntil('\n');
-    int tabIdx = line.indexOf('\t');
-    if (tabIdx > 0) line = line.substring(0, tabIdx);
-    line.trim();
-
-    if (config.store.numplaylist && line.length() > 0)
-      _plCache[i] = String(globalIdx + 1) + " " + line;
-    else
-      _plCache[i] = line;
+    uint16_t pos = (uint16_t)(startIdx + i + 1);
+    if (pos > vlen) break;
+    char buf[BUFLEN];
+    if (!config.viewLine(pos, buf, sizeof(buf))) continue;
+    _plCache[i] = String(buf);
   }
+}
 
-  playlist.close();
-  index.close();
+/* 分类页：条目数很少（全部 + 各分类，≤13），因此按整页重绘，
+   行样式复用 _printMoving（同一字体、同一选中配色），不引入第二套排版。 */
+#if L10N_LANGUAGE == LANG_CN
+  #define CAT_ALL_LABEL "全部电台"
+#else
+  #define CAT_ALL_LABEL "ALL STATIONS"
+#endif
+
+void PlayListWidget::drawCategories(uint8_t selected) {
+#ifndef DSP_LCD
+  uint8_t items = (uint8_t)(config.catTotal() + 1);   /* 0 = 全部电台 */
+  uint8_t per   = _plTtemsCount;
+  if (per == 0) return;
+
+  uint8_t top = (selected >= per) ? (uint8_t)(selected - per + 1) : 0;
+  _plCurrentPos = (uint16_t)(selected - top);
+
+  dsp.fillRect(0, _plYStart, dsp.width(),
+               (int16_t)per * _plItemHeight, config.theme.background);
+
+  char buf[80];
+  for (uint8_t i = 0; i < per; i++) {
+    uint8_t idx = (uint8_t)(top + i);
+    if (idx >= items) { _printMoving(i, ""); continue; }
+    if (idx == 0) {
+      snprintf(buf, sizeof(buf), "%s (%u)", CAT_ALL_LABEL, (unsigned)config.playlistLength());
+    } else {
+      snprintf(buf, sizeof(buf), "%s (%u)",
+               config.catNameAt((uint8_t)(idx - 1)), (unsigned)config.catCountAt((uint8_t)(idx - 1)));
+    }
+    _printMoving(i, buf);
+  }
+  _plLastGlobalPos = (int16_t)selected + 1;
+  if (_current) _current->setText("");
+#else
+  config.setViewCat(CAT_ALL);
+  dsp.clear();
+  _fillPlMenu(1, _plTtemsCount);
+  dsp.setCursor(0, 1);
+  dsp.write(uint8_t(126));
+#endif
 }
 
 void PlayListWidget::drawPlaylist(uint16_t currentItem) {
@@ -2223,40 +2298,21 @@ void PlayListWidget::_printScroll(uint8_t pos,
 }
 
 uint8_t PlayListWidget::_fillPlMenu(int from, uint8_t count) {
-    int     ls = from;
     uint8_t c = 0;
-    bool    finded = false;
-    if (config.playlistLength() == 0) { return 0; }
-    File playlist = config.SDPLFS()->open(REAL_PLAYL, "r");
-    File index = config.SDPLFS()->open(REAL_INDEX, "r");
-    while (true) {
-        if (ls < 1) {
-            ls++;
+    uint16_t vlen = config.viewLength();
+    if (vlen == 0) { return 0; }
+    for (int ls = from; ls < from + (int)count; ls++) {
+        if (ls < 1) {                 /* 列表顶端以上的空行 */
             _printScroll(c, "");
             c++;
             continue;
         }
-        if (!finded) {
-            index.seek((ls - 1) * 4, SeekSet);
-            uint32_t pos;
-            index.readBytes((char*)&pos, 4);
-            finded = true;
-            index.close();
-            playlist.seek(pos, SeekSet);
-        }
-        bool pla = true;
-        while (pla) {
-            pla = playlist.available();
-            String stationName = playlist.readStringUntil('\n');
-            stationName = stationName.substring(0, stationName.indexOf('\t'));
-            if (config.store.numplaylist && stationName.length() > 0) { stationName = String(from + c) + " " + stationName; }
-            _printScroll(c, stationName.c_str());
-            c++;
-            if (c >= count) { break; }
-        }
-        break;
+        if ((uint16_t)ls > vlen) break;
+        char buf[BUFLEN];
+        if (!config.viewLine((uint16_t)ls, buf, sizeof(buf))) { _printScroll(c, ""); c++; continue; }
+        _printScroll(c, buf);
+        c++;
     }
-    playlist.close();
     return c;
 }
 /**************************
@@ -2271,7 +2327,10 @@ void DateWidget::update() {
 
   char dateBuf[64];
   uint8_t fmt = config.store.dateFormat;
-  #if (DSP_MODEL==DSP_ST7789 || DSP_MODEL==DSP_ILI9341)
+  /* 这段是给欧洲长日期格式留的兼容处理: 老布局宽度不够, 长格式(带星期)
+     会被强制降为最短格式. 但中文必须带星期, 而且本布局日期框宽 220px,
+     "2025年9月16日 星期二" 实测约 110px, 完全装得下 —— 故中文跳过此降级. */
+  #if (DSP_MODEL==DSP_ST7789 || DSP_MODEL==DSP_ILI9341) && (L10N_LANGUAGE != LANG_CN)
     if (fmt > 1) {
       fmt = 0; 
     }
@@ -2390,18 +2449,12 @@ void WeatherIconWidget::_draw(){
 }
 
 void WeatherIconWidget::setIcon(const char* code) {
-  const IconSet& set = currentIconSet();
-
-  WeatherIconId id = iconIdFromCode(code);
-
-  if (id == WI_UNKNOWN) {
-    _img = set.fallback;
-  } else {
-    _img = set.icons[(int)id];
-  }
-
-  _iw = set.w;
-  _ih = set.h;
+  /* 彩色图标解码到静态缓冲，透明像素填控件背景色（drawRGBBitmap 无 alpha）。
+     缓冲只有一份，故同一时刻仅能有一个 WeatherIconWidget 承载天气图标。 */
+  uint16_t bg = _bgcolor ? _bgcolor : config.theme.background;
+  _img = qwIconDecode(code, bg);
+  _iw = WX_ICON_W;
+  _ih = WX_ICON_H;
 
   if (_active && !_locked) {
     _clear();
@@ -2471,6 +2524,100 @@ void StationNumWidget::_clear() {
     dsp.fillRect(_config.left, _config.top,
                  _dimension, _dimension / 2,
                  _bgcolor);
+}
+
+/**************************
+      BATTERY WIDGET
+ **************************/
+/* 布局说明（总宽 44，与站号控件同位，起于 x=4）：
+     ├ 10 ┼2┼ …数字右对齐… ┤
+     电池外框 10×10，正极帽 2×4 贴在外框右侧，
+     内部填充区 6×6 按百分比伸缩；数字用字号 0（DejaVuSans8）。
+   宽度依据（DejaVuSans8 实测 xAdvance）：数字 7px、% 10px，
+   故 "100%" = 7*3+10 = 31px，是本控件的最宽字符串。
+   图标 12px + 文字 31px = 43px ≤ 44，留 1px 间隙。
+   x=4 起算，右边界 48，未越过 meta 行文本区（x=46 起，居中排版，
+   正常长度台名不会贴到 46）。整体比原 38px 宽 6px，仍不侵入正文。 */
+static constexpr uint16_t BATW_TOTAL_W = 44;
+static constexpr uint16_t BATW_BOX_H   = 19;
+static constexpr uint16_t BATW_BODY_W  = 10;
+static constexpr uint16_t BATW_BODY_H  = 10;
+static constexpr uint16_t BATW_CAP_W   = 2;
+static constexpr uint16_t BATW_CAP_H   = 4;
+static constexpr uint16_t BATW_LOW_COLOR = 0xF800;   // 低电红
+
+void BatteryWidget::init(WidgetConfig conf, uint16_t fgcolor, uint16_t bgcolor) {
+    Widget::init(conf, fgcolor, bgcolor);
+    _width = BATW_TOTAL_W;
+}
+
+void BatteryWidget::setLevel(uint8_t pct, bool present, bool low) {
+    if (pct > 100) pct = 100;
+    if (pct == _pct && present == _present && low == _low) return;
+    _pct     = pct;
+    _present = present;
+    _low     = low;
+    if (!_low) _blinkOn = true;   // 退出低电时确保可见
+    _draw();
+}
+
+void BatteryWidget::loop() {
+    if (!_active) return;
+    const uint32_t now = millis();
+
+    // 每秒同步一次电量（采样节流在 Battery::loop 里，这里只搬数据）
+    if ((int32_t)(now - _lastTick) >= 1000) {
+        _lastTick = now;
+        setLevel(battery.percent(), battery.present(), battery.low());
+    }
+
+    // 低电闪烁：500ms 一档，只重画图标区，不碰数字
+    if (_low && _present) {
+        if ((int32_t)(now - _lastBlink) >= 500) {
+            _lastBlink = now;
+            _blinkOn = !_blinkOn;
+            if (_blinkOn) _draw(); else _clear();
+        }
+    }
+}
+
+void BatteryWidget::_draw() {
+    if (!_active) return;
+    const int16_t  x   = _config.left;
+    const int16_t  y   = _config.top;
+    const uint16_t col = _low ? BATW_LOW_COLOR : _fgcolor;
+
+    _clear();
+
+    const int16_t bodyTop = y + (BATW_BOX_H - BATW_BODY_H) / 2;
+    dsp.drawRect(x, bodyTop, BATW_BODY_W, BATW_BODY_H, col);
+    dsp.fillRect(x + BATW_BODY_W, bodyTop + (BATW_BODY_H - BATW_CAP_H) / 2, BATW_CAP_W, BATW_CAP_H, col);
+
+    if (_present) {
+        // 留 1px 边框余量，100% 也不贴边
+        const uint16_t fillMax = BATW_BODY_W - 4;
+        uint16_t w = (uint32_t)fillMax * _pct / 100;
+        if (_pct > 0 && w == 0) w = 1;      // 1% 也画出一条，避免看起来像空电
+        if (w) dsp.fillRect(x + 2, bodyTop + 2, w, BATW_BODY_H - 4, col);
+    }
+
+    char buf[6];
+    if (_present) snprintf(buf, sizeof(buf), "%d%%", _pct);
+    else          strlcpy(buf, "--", sizeof(buf));
+
+    const GFXfont* fnt = yoScrollFont(0);
+    dsp.setFont(fnt);
+    dsp.setTextSize(1);
+    dsp.setTextColor(col, _bgcolor);
+    const uint16_t tw = yoStringWidth(fnt, buf);
+    dsp.setCursor(x + BATW_TOTAL_W - tw,
+                  y + BATW_BOX_H / 2 - yoFontHeight(fnt) / 2 + yoBaselineOffset(fnt));
+    yoPrintUtf8(dsp, buf, col, _bgcolor, fnt);
+    dsp.setFont();
+}
+
+void BatteryWidget::_clear() {
+    dsp.fillRect(_config.left, _config.top, BATW_TOTAL_W, BATW_BOX_H, _bgcolor);
 }
 
 /**************************

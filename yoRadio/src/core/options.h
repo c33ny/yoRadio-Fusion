@@ -364,6 +364,9 @@ The connection tables are located here https://github.com/e2002/yoradio#connecti
 #ifndef STATION_WIDGETS
   #define STATION_WIDGETS  true   // display station number and play mode widgets in meta row
 #endif
+#ifndef BATTERY_WIDGET
+  #define BATTERY_WIDGET   false  // 左上角显示电池电量（替代站号），需配合 BATTERY_PIN
+#endif
 #ifndef SD_AUTOPLAY
   #define SD_AUTOPLAY      true   // auto play from SD card when inserted
 #endif
@@ -511,6 +514,7 @@ The connection tables are located here https://github.com/e2002/yoradio#connecti
 #define DE  10
 #define LANG_IT  11
 #define LANG_RO  12
+#define LANG_CN  13  // 简体中文 (locale/displayL10n_cn.h)
 #ifndef L10N_LANGUAGE
   #define L10N_LANGUAGE EN
 #endif

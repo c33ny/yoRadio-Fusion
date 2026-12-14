@@ -1,6 +1,7 @@
 #include "Arduino.h"
 #include "core/options.h"
 #include "core/config.h"
+#include "core/battery.h"
 #include "pluginsManager/pluginsManager.h"
 #include "plugins/backlight/backlight.h" // backlight plugin
 #include "plugins/ledstrip/ledstrip.h" // ledstrip plugin
@@ -87,6 +88,8 @@ extern decode_results irResults;
 
 void setup() {
   Serial.begin(115200);
+  delay(300);
+  Serial.println("\n##DIAG#\t0:setup start");
     EEPROM.begin(EEPROM_SIZE);
 #if IR_PIN != 255
     irQueue = xQueueCreate(4, sizeof(IRCommand));
@@ -104,10 +107,20 @@ void setup() {
   pm.init();     // pluginsManager
   pm.on_setup();
   config.init();
+  Serial.println("##DIAG#\tD:after config.init");
+#if BATTERY_WIDGET
+  battery.init();
+  Serial.printf("##DIAG#\tbattery: %umV %u%% present=%d\n",
+                battery.voltageMv(), battery.percent(), (int)battery.present());
+#endif
   clock_tts_setup();
+  Serial.println("##DIAG#\tE:after clock_tts_setup");
   display.init();
+  Serial.println("##DIAG#\tF:after display.init");
   player.init();
+  Serial.println("##DIAG#\tG:after player.init");
   network.begin();
+  Serial.println("##DIAG#\tH:after network.begin");
   if (network.status != CONNECTED && network.status!=SDREADY) {
     netserver.begin();
     initControls();
@@ -120,11 +133,14 @@ void setup() {
     Serial.print("##[BOOT]#\tSD search\t");
   }
   config.initPlaylistMode();
+  Serial.println("##DIAG#\tI:after initPlaylistMode");
   netserver.begin();
   telnet.begin();
+  Serial.println("##DIAG#\tJ:after telnet.begin");
   initControls();
   display.putRequest(DSP_START);
   while(!display.ready()) delay(10);
+  Serial.println("##DIAG#\tK:display ready");
   #if USE_OTA
     setupOTA();
   #endif

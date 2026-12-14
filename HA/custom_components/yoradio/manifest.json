@@ -1,0 +1,9 @@
+{
+  "domain": "yoradio",
+  "name": "yoRadio",
+  "documentation": "https://github.com/e2002/yoradio",
+  "dependencies": ["mqtt"],
+  "codeowners": ["@e2002"],
+  "requirements": [],
+  "version": "0.9.553"
+}

@@ -3,6 +3,7 @@
 //
 
 #include "esp_log.h"
+#include "driver/gpio.h"
 #define LOG_TAG "yoEncoder"
 
 #include "yoEncoder.h"
@@ -18,7 +19,11 @@ void IRAM_ATTR yoEncoder::readEncoder_ISR()
 		/**/
 		this->old_AB <<= 2; //remember previous state
 
-		int8_t ENC_PORT = ((digitalRead(this->encoderBPin)) ? (1 << 1) : 0) | ((digitalRead(this->encoderAPin)) ? (1 << 0) : 0);
+		/* 中断上下文里不要用 digitalRead()：一旦引脚没被 periman 登记成 GPIO，
+		   __digitalRead() 会调 log_w() → log_printfv() → ets_printf() 并忙等
+		   UART0 TX 空闲，在 ISR 里等于关中断死等 → Interrupt WDT 重启。
+		   gpio_get_level() 只读寄存器，是恒定时间的，安全。 */
+		int8_t ENC_PORT = ((gpio_get_level((gpio_num_t)this->encoderBPin)) ? (1 << 1) : 0) | ((gpio_get_level((gpio_num_t)this->encoderAPin)) ? (1 << 0) : 0);
 
 		this->old_AB |= (ENC_PORT & 0x03); //add current state
 

@@ -11,6 +11,11 @@
 #include "driver/rtc_io.h"
 #include "../pluginsManager/pluginsManager.h"
 
+#ifndef IS_LIST_MODE
+/* 两级列表共用判定：分类页与电台页都属于"列表模式" */
+#define IS_LIST_MODE() (display.mode() == STATIONS || display.mode() == CATEGORIES)
+#endif
+
 long encOldPosition  = 0;
 long enc2OldPosition  = 0;
 int lpId = -1;
@@ -99,6 +104,47 @@ void initControls() {
     wakeCheckUntil = millis() + 600;
   }
 
+  /* ---- 引脚方向/上下拉必须在 core 初始化之后再设一次 ----
+     yoEncoder 构造函数和 OneButton 构造函数都会调用 pinMode()，而全局对象
+     的构造早于 esp32-hal 的 perimanInit()。periman 的引脚登记会因此被清空，
+     后果有两条，实测都能看到：
+       1) 引脚实际没有上下拉 → 浮空抖动 → ISR 持续触发（实测每 11 ms 一条）；
+       2) ISR 里的 digitalRead() 查不到 GPIO 登记，走 log_w() → ets_printf()
+          → UART0 忙等，在中断上下文里直接触发 Interrupt WDT，重启循环。
+     所以这里对所有实际启用的按键/编码器引脚重新 pinMode 一次。 */
+  #if ENC_BTNL!=255
+    pinMode(ENC_BTNL, ENC_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+    pinMode(ENC_BTNR, ENC_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+  #endif
+  #if ENC_BTNB!=255
+    pinMode(ENC_BTNB, ENC_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+  #endif
+  #if ENC2_BTNL!=255
+    pinMode(ENC2_BTNL, ENC2_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+    pinMode(ENC2_BTNR, ENC2_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+  #endif
+  #if ENC2_BTNB!=255
+    pinMode(ENC2_BTNB, ENC2_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+  #endif
+  #if BTN_LEFT!=255
+    pinMode(BTN_LEFT, BTN_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+  #endif
+  #if BTN_CENTER!=255
+    pinMode(BTN_CENTER, BTN_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+  #endif
+  #if BTN_RIGHT!=255
+    pinMode(BTN_RIGHT, BTN_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+  #endif
+  #if BTN_UP!=255
+    pinMode(BTN_UP, BTN_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+  #endif
+  #if BTN_DOWN!=255
+    pinMode(BTN_DOWN, BTN_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+  #endif
+  #if BTN_MODE!=255
+    pinMode(BTN_MODE, BTN_INTERNALPULLUP ? INPUT_PULLUP : INPUT);
+  #endif
+
 #if ENC_BTNL!=255
   encoder.begin();
   encoder.setup(readEncoderISR);
@@ -186,9 +232,7 @@ void encodersLoop(yoEncoder *enc, bool first){
     first = first?(first && encBtnState):(!encBtnState);
     if(first){
       int nv = config.store.volume+encoderDelta;
-      if(nv<0) nv=0;
-      if(nv>254) nv=254;
-      player.setVol((uint8_t)nv);  
+      player.setVol(volNormalize(nv));
     }else{
       if(encoderDelta > 0) player.next(); else player.prev();
     }
@@ -201,7 +245,7 @@ void encodersLoop(yoEncoder *enc, bool first){
           if(encoderDelta > 0) player.next(); else player.prev();
           return;
         }
-        display.putRequest(NEWMODE, STATIONS);
+        display.putRequest(NEWMODE, CATEGORIES);   /* 第一级：分类页 */
         return; // removed blocking wait
       }
       controlsEvent(encoderDelta > 0, encoderDelta);
@@ -338,9 +382,9 @@ void irLoop() {
         // if (!irResults.repeat /* && irResults.command!=0*/) { irVolRepeat = 0; }
         if (irResults.repeat) {
             switch (irVolRepeat) {
-                case 1: controlsEvent(display.mode() == STATIONS ? false : true); break;
+                case 1: controlsEvent(IS_LIST_MODE() ? false : true); break;
 
-                case 2: controlsEvent(display.mode() == STATIONS ? true : false); break;
+                case 2: controlsEvent(IS_LIST_MODE() ? true : false); break;
             }
         } else {
             irVolRepeat = 0;
@@ -373,12 +417,13 @@ void irLoop() {
                             break;
                         }
                         case IR_BACK: {
-                            if (display.mode() == STATIONS) display.putRequest(NEWMODE, PLAYER);
+                            if (display.mode() == STATIONS) display.putRequest(NEWMODE, CATEGORIES);
+                            else if (display.mode() == CATEGORIES) display.putRequest(NEWMODE, PLAYER);
                             if (display.mode() == NUMBERS) irBackspace();
                             break;
                         }
                         case IR_PREV: {
-                            if (display.mode() == STATIONS) {
+                            if (IS_LIST_MODE()) {
                                 controlsEvent(true);
                                 break;
                             } else {
@@ -387,7 +432,7 @@ void irLoop() {
                             break;
                         }
                         case IR_NEXT: {
-                            if (display.mode() == STATIONS) {
+                            if (IS_LIST_MODE()) {
                                 controlsEvent(false);
                                 break;
                             } else {
@@ -401,16 +446,18 @@ void irLoop() {
                                 display.numOfNextStation = 0;
                                 break;
                             }
-                            display.putRequest(NEWMODE, display.mode() == PLAYER ? STATIONS : PLAYER);
+                            if (display.mode() == PLAYER) display.putRequest(NEWMODE, CATEGORIES);
+                            else if (display.mode() == STATIONS) display.putRequest(NEWMODE, CATEGORIES);
+                            else display.putRequest(NEWMODE, PLAYER);
                             break;
                         }
                         case IR_VOLUME_DOWN: {
-                            controlsEvent(display.mode() == STATIONS ? true : false);
+                            controlsEvent(IS_LIST_MODE() ? true : false);
                             irVolRepeat = 2;
                             break;
                         }
                         case IR_VOLUME_UP: {
-                            controlsEvent(display.mode() == STATIONS ? false : true);
+                            controlsEvent(IS_LIST_MODE() ? false : true);
                             irVolRepeat = 1;
                             break;
                         }
@@ -483,7 +530,10 @@ void onBtnLongPressStart(int id) {
 #       if defined(DUMMYDISPLAY) && !defined(USE_NEXTION)
         break;
 #       endif
-        display.putRequest(NEWMODE, display.mode() == PLAYER ? STATIONS : PLAYER);
+        /* 长按在列表层逐级后退：电台列表 → 分类 → 播放页 */
+        if (display.mode() == PLAYER)          display.putRequest(NEWMODE, CATEGORIES);
+        else if (display.mode() == STATIONS)   display.putRequest(NEWMODE, CATEGORIES);
+        else                                   display.putRequest(NEWMODE, PLAYER);
         break;
       }
     case EVT_ENC2BTNB: {
@@ -545,9 +595,9 @@ void onBtnDuringLongPress(int id) {
       case EVT_BTNUP:
       case EVT_BTNDOWN: {
           if (display.mode() == PLAYER) {
-            display.putRequest(NEWMODE, STATIONS);
+            display.putRequest(NEWMODE, CATEGORIES);
           }
-          if (display.mode() == STATIONS) {
+          if (display.mode() == STATIONS || display.mode() == CATEGORIES) {
             controlsEvent(id == EVT_BTNDOWN);
           }
           break;
@@ -563,7 +613,7 @@ void controlsEvent(bool toRight, int8_t volDelta) {
     display.numOfNextStation = 0;
     display.putRequest(NEWMODE, PLAYER);
   }
-  if (display.mode() != STATIONS) {
+  if (display.mode() != STATIONS && display.mode() != CATEGORIES) {
     #if !defined(DUMMYDISPLAY) || defined(USE_NEXTION)
       display.putRequest(NEWMODE, VOL);          // Hangerő képernyőre vált.
     #endif
@@ -578,10 +628,21 @@ void controlsEvent(bool toRight, int8_t volDelta) {
       player.stepVol(toRight);
     }
   }
+  if (display.mode() == CATEGORIES) {
+    display.resetQueue();
+    int n = (int)config.catTotal() + 1;                 /* 0 = 全部电台 */
+    int p = (int)display.catPlItem + (toRight ? 1 : -1);
+    if (p < 0) p = n - 1;
+    if (p >= n) p = 0;
+    display.catPlItem = (uint8_t)p;
+    display.putRequest(DRAWCATEGORIES);
+    return;
+  }
   if (display.mode() == STATIONS) {
     display.resetQueue();
     int p = toRight ? display.currentPlItem + 1 : display.currentPlItem - 1;
-    uint16_t cs = config.playlistLength();
+    uint16_t cs = config.viewLength();                  /* 视图长度：过滤时含首行"返回" */
+    if (cs < 1) cs = 1;
     if (p < 1) p = cs;
     if (p > cs) p = 1;
     display.currentPlItem = p;
@@ -615,13 +676,29 @@ void onBtnClick(int id) {
             delay(200);
           #endif
         }
+        if (display.mode() == CATEGORIES) {
+          /* 第一级确认：0 = 全部电台，其余进入对应分类 */
+          uint8_t sel = display.catPlItem;
+          config.setViewCat(sel == 0 ? CAT_ALL : (uint8_t)(sel - 1));
+          display.putRequest(NEWMODE, STATIONS);
+          break;
+        }
         if (display.mode() == STATIONS) {
+          /* 分类视图首行是"返回"，按下即退回分类页而不切台 */
+          if (config.viewFiltered() && display.currentPlItem == 1) {
+            display.putRequest(NEWMODE, CATEGORIES);
+            #ifdef DSP_LCD
+              delay(200);
+            #endif
+            break;
+          }
+          uint16_t st = config.viewToStation(display.currentPlItem);
+          if (st < 1) break;                     /* 视图位置无效，不动作 */
           display.putRequest(NEWMODE, PLAYER);
           #ifdef DSP_LCD
             delay(200);
           #endif
-          display.putRequest(CLOSEPLAYLIST, display.currentPlItem);
-          //player.sendCommand({PR_PLAY, display.currentPlItem});
+          display.putRequest(CLOSEPLAYLIST, st);
         }
         if(network.status==SOFT_AP || display.mode()==LOST){
           #ifdef USE_SD
@@ -651,10 +728,10 @@ void onBtnClick(int id) {
                 player.next();
               }
             }else{
-              display.putRequest(NEWMODE, STATIONS);
+              display.putRequest(NEWMODE, CATEGORIES);
             }
           }
-          if (display.mode() == STATIONS) {
+          if (IS_LIST_MODE()) {
             controlsEvent(id == EVT_BTNDOWN);
           }
         }

@@ -251,6 +251,7 @@ class AsyncWebSocket: public AsyncWebHandler {
     AwsEventHandler _eventHandler;
     bool _enabled;
     AsyncWebLock _lock;
+    uint16_t _wsKeepAlive;   // 新连接继承的自动 ping 周期（秒），0=关闭
 
   public:
     AsyncWebSocket(const String& url);
@@ -268,6 +269,11 @@ class AsyncWebSocket: public AsyncWebHandler {
     void close(uint32_t id, uint16_t code=0, const char * message=NULL);
     void closeAll(uint16_t code=0, const char * message=NULL);
     void cleanupClients(uint16_t maxClients = DEFAULT_MAX_WS_CLIENTS);
+
+    /* 服务端级保活设置：对已连接客户端立即生效，并作为新连接的默认值。
+       原库只有 client 级别的 keepAlivePeriod()，服务端无法统一配置。 */
+    void keepAlivePeriod(uint16_t seconds);
+    uint16_t keepAlivePeriod() const { return _wsKeepAlive; }
 
     void ping(uint32_t id, uint8_t *data=NULL, size_t len=0);
     void pingAll(uint8_t *data=NULL, size_t len=0); //  done

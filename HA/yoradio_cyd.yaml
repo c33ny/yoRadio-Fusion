@@ -1,0 +1,139 @@
+# =============================================================================
+# yoRadio Fusion (ESP32-S3 ES3C28P) — Home Assistant MQTT integration (package)
+# =============================================================================
+# Loaded via `homeassistant.packages: !include_dir_named packages`.
+#
+# Topic layout (verified against firmware + component source):
+#   yoradio/status    {"status":0|1,"station":N,"name":"..","title":"..","on":0|1}
+#   yoradio/volume    0..100                          (retained, plain number)
+#   yoradio/playlist  http://<device-ip>/data/playlist.csv   (retained)
+#   yoradio/station   {"id":N,"count":M,"name":"..","url":"..","ovol":K}
+#   yoradio/command   <- everything HA writes goes here
+#
+# root_topic must be "yoradio" (NO trailing slash) so it meets the firmware's
+# MQTT_ROOT_TOPIC "yoradio/" on "yoradio/command".
+#
+# Broker: Mosquitto add-on at <broker-ip>:1883, credentials <mqtt-user> / <mqtt-password>.
+#
+# NOTE: modern Home Assistant removed the legacy "switch:/number:/sensor:/
+# binary_sensor: + platform: mqtt" YAML style. All MQTT entities are now
+# declared under the single `mqtt:` integration key as a list of
+# "- <platform>:" entries. The media_player below is our own custom component
+# (platform: yoradio) and is unaffected.
+# =============================================================================
+
+
+# ── 1) Media player — the main control surface (custom component) ────────────
+media_player:
+  - platform: yoradio
+    name: yoRadio
+    root_topic: yoradio
+    max_volume: "100"
+
+
+# ── 2..5) All MQTT-based entities under the mqtt: integration ───────────────
+mqtt:
+  # Power switch — mirrors the display/screen state
+  - switch:
+      name: "yoRadio Power"
+      unique_id: yoradio_power
+      icon: mdi:radio
+      state_topic: "yoradio/status"
+      value_template: "{{ 'ON' if value_json.on == 1 else 'OFF' }}"
+      availability_topic: "yoradio/status"
+      availability_template: "{{ 'online' if value_json is defined else 'offline' }}"
+      command_topic: "yoradio/command"
+      payload_on: "turnon"
+      payload_off: "turnoff"
+      state_on: "ON"
+      state_off: "OFF"
+      optimistic: false
+      retain: false
+      qos: 1
+
+  # Volume number — absolute 0..100
+  - number:
+      name: "yoRadio Volume"
+      unique_id: yoradio_volume
+      icon: mdi:volume-high
+      state_topic: "yoradio/volume"
+      command_topic: "yoradio/command"
+      command_template: "vol {{ value | int }}"
+      min: 0
+      max: 100
+      step: 1
+      mode: slider
+      retain: false
+      qos: 1
+
+  # Now playing (current ICY metadata, falls back to station name)
+  - sensor:
+      name: "yoRadio Now Playing"
+      unique_id: yoradio_now_playing
+      icon: mdi:music-note
+      state_topic: "yoradio/status"
+      value_template: "{{ value_json.title }}"
+      availability_topic: "yoradio/status"
+      availability_template: "{{ 'online' if value_json is defined else 'offline' }}"
+
+  # Station name as shown on the display
+  - sensor:
+      name: "yoRadio Station"
+      unique_id: yoradio_station_name
+      icon: mdi:radio-tower
+      state_topic: "yoradio/status"
+      value_template: "{{ value_json.name }}"
+
+  # Station index within the playlist
+  - sensor:
+      name: "yoRadio Station Index"
+      unique_id: yoradio_station_index
+      icon: mdi:format-list-numbered
+      state_topic: "yoradio/station"
+      value_template: "{{ value_json.id }}"
+
+  # Total playlist size
+  - sensor:
+      name: "yoRadio Playlist Size"
+      unique_id: yoradio_playlist_size
+      icon: mdi:format-list-bulleted
+      state_topic: "yoradio/station"
+      value_template: "{{ value_json.count }}"
+
+  # Exact stream URL currently in use
+  - sensor:
+      name: "yoRadio Stream URL"
+      unique_id: yoradio_stream_url
+      icon: mdi:link-variant
+      state_topic: "yoradio/station"
+      value_template: "{{ value_json.url }}"
+
+  # Per-station output volume correction (ovol)
+  - sensor:
+      name: "yoRadio Station Volume Trim"
+      unique_id: yoradio_station_ovol
+      icon: mdi:tune-vertical
+      state_topic: "yoradio/station"
+      value_template: "{{ value_json.ovol }}"
+      entity_category: diagnostic
+
+  # Playback state as a plain string
+  - sensor:
+      name: "yoRadio Playback State"
+      unique_id: yoradio_playback_state
+      icon: mdi:play-circle-outline
+      state_topic: "yoradio/status"
+      value_template: >-
+        {% if value_json.status == 1 %}playing{% else %}stopped{% endif %}
+      json_attributes_topic: "yoradio/status"
+      json_attributes_template: "{{ value_json | tojson }}"
+
+  # Binary sensor — is audio actually playing
+  - binary_sensor:
+      name: "yoRadio Playing"
+      unique_id: yoradio_playing
+      icon: mdi:play
+      state_topic: "yoradio/status"
+      value_template: "{{ 'ON' if value_json.status == 1 and value_json.on == 1 else 'OFF' }}"
+      availability_topic: "yoradio/status"
+      availability_template: "{{ 'online' if value_json is defined else 'offline' }}"

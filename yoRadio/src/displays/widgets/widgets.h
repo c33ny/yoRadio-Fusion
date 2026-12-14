@@ -114,6 +114,10 @@ class ScrollWidget: public TextWidget {
     void setText(const char* txt);
     void setText(const char* txt, const char *format);
     void setWindowWidth(uint16_t w);
+    /* 指定本控件的汉字点阵档位 (0 = 按字体行高自动)。
+       只影响本控件的绘制与滚动宽度, 不影响其它控件。
+       用途: 天气跑马灯的 textsize 与曲目名同为 2, 但希望汉字小一号。 */
+    void setCnPx(uint8_t px) { _cnPx = px; }
   private:
     char *_sep;
     char *_window;
@@ -125,6 +129,7 @@ class ScrollWidget: public TextWidget {
     uint32_t _scrolldelay;
     uint16_t _sepwidth, _startscrolldelay;
     uint8_t _charWidth;
+    uint8_t _cnPx = 0;      /* 汉字档位覆盖: 0 = 自动, 见 setCnPx() */
     uint16_t _winLeft(bool fb = false) const;
     psFrameBuffer* _fb=nullptr;
     /* pixel-alapú scroll support (FreeSans fontokhoz) */
@@ -308,6 +313,28 @@ class StationNumWidget: public Widget {
     void _clear();
 };
 
+/* 电池电量控件：外框 + 内部填充 + 右侧两位数百分比。
+   低电时外框变红并闪烁（由 loop() 驱动），供左上角替代站号使用。 */
+class BatteryWidget: public Widget {
+  public:
+    BatteryWidget() {}
+    BatteryWidget(WidgetConfig conf, uint16_t fgcolor, uint16_t bgcolor) { init(conf, fgcolor, bgcolor); }
+    ~BatteryWidget() {}
+    using Widget::init;
+    void init(WidgetConfig conf, uint16_t fgcolor, uint16_t bgcolor);
+    void setLevel(uint8_t pct, bool present, bool low);
+    void loop();
+  protected:
+    uint8_t  _pct       = 0;
+    bool     _present   = false;
+    bool     _low       = false;
+    bool     _blinkOn   = true;
+    uint32_t _lastTick  = 0;
+    uint32_t _lastBlink = 0;
+    void _draw();
+    void _clear();
+};
+
 class PlayModeWidget: public Widget {
   public:
     PlayModeWidget() {}
@@ -328,8 +355,11 @@ class PlayListWidget: public Widget {
     using Widget::init;
     void init(ScrollWidget* current);
     void drawPlaylist(uint16_t currentItem);
+    void drawCategories(uint8_t selected);
     inline uint16_t itemHeight(){ return _plItemHeight; }
     inline uint16_t currentTop(){ return _plYStart+_plCurrentPos*_plItemHeight; }
+    inline int16_t  yStart(){ return _plYStart; }
+    inline uint8_t  pageItems(){ return _plTtemsCount; }
 
   private:
     ScrollWidget* _current;

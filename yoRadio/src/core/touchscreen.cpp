@@ -212,9 +212,9 @@ bool istouched = _istouched();
         case TSD_UP:
         case TSD_DOWN: {
             touchLongPress=millis();
-            if(display.mode()==PLAYER || display.mode()==STATIONS){
+            if(display.mode()==PLAYER || display.mode()==STATIONS || display.mode()==CATEGORIES){
               int16_t yDelta = map(abs(touchStation - touchY), 0, _height, 0, TS_STEPS);
-              display.putRequest(NEWMODE, STATIONS);
+              if(display.mode()==PLAYER) display.putRequest(NEWMODE, CATEGORIES);  /* 第一级：分类页 */
               if (yDelta>1) {
                 controlsEvent((touchStation - touchY)<0);
                 touchStation = touchY;
@@ -252,7 +252,9 @@ bool istouched = _istouched();
                         onBtnClick(EVT_BTNCENTER);
                     }
         }else{
-          display.putRequest(NEWMODE, display.mode() == PLAYER ? STATIONS : PLAYER);
+          if (display.mode() == PLAYER)        display.putRequest(NEWMODE, CATEGORIES);
+          else if (display.mode() == STATIONS) display.putRequest(NEWMODE, CATEGORIES);
+          else                                 display.putRequest(NEWMODE, PLAYER);
         }
       }
       direct = TSD_STAY;

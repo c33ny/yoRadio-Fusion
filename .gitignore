@@ -16,3 +16,15 @@ Thumbs.db
 # Python cache
 __pycache__/
 *.pyc
+
+# --- Local credentials: never commit -------------------------------
+# mqttoptions.h holds broker address + username/password.
+# Copy mqttoptions.example.h to mqttoptions.h and fill in your own.
+yoRadio/mqttoptions.h
+
+# --- Local backups and scratch files -------------------------------
+yoRadio/backup_*/
+*.bak_*
+*.bak_diag
+*.before_cat
+*.bak_ws

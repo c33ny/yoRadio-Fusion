@@ -84,9 +84,9 @@ bool CommandHandler::exec(const char *command, const char *value, uint8_t cid) {
     return true;
   }
   if (strEquals(command, "vol")){
-    int v = atoi(value);
-    config.store.volume = v < 0 ? 0 : (v > 100 ? 100 : v);
-    player.setVol(v);
+    /* 原实现给 store.volume 限了 0..100，却把未限幅的 v 交给 setVol()，
+       两条路互相覆盖，导致 vol 200 之后屏幕显示 200%。统一走 volNormalize()。 */
+    player.setVol(volNormalize(atoi(value)));
     return true;
   }
   if (strEquals(command, "dspon"))     { config.setDspOn(atoi(value)!=0); return true; }
@@ -155,6 +155,8 @@ if (strEquals(command, "brightness")) {
   if (strEquals(command, "lat"))              { config.saveValue(config.store.weatherlat, value, 10); return true; }
   if (strEquals(command, "lon"))              { config.saveValue(config.store.weatherlon, value, 10); return true; }
   if (strEquals(command, "key"))              { config.setWeatherKey(value); return true; }
+  if (strEquals(command, "whost"))            { config.setWeatherHost(value); return true; }
+  if (strEquals(command, "aqi"))              { config.setShowAqi(atoi(value) != 0); return true; }
   if (strEquals(command, "wint"))  { config.saveValue(&config.store.weatherSyncInterval, static_cast<uint16_t>(atoi(value))); return true; }
   
   if (strEquals(command, "volume"))  { player.setVol(static_cast<uint8_t>(atoi(value))); return true; }

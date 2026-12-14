@@ -2158,6 +2158,16 @@ int Audio::read_ID3_Header(uint8_t* data, size_t len) {
     // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if (m_controlCounter == MP3_SYLT) { // SYLT
         m_controlCounter = MP3_SKIP;
+        /* USLT（Unsynchronized Lyrics）被 MP3_TAG 一并路由到这里，但它的结构只有
+           "编码 + 语言 + 描述符 + 纯正文"，没有 SYLT 那种"每行后跟 4 字节时间戳"。
+           用 SYLT 的规则去解，会把歌词正文的字节当时间戳，容易只解出歌词行却一条
+           时间戳都没有，使 m_syltLines.size() > m_syltTimeStamp.size()，随后
+           calculateAudioTime() 索引时间戳表越界（空表 data() 为 nullptr → LoadProhibited 重启）。
+           不同步歌词本来也无法按时间显示，这里直接跳过，只保留日志。 */
+        if (startsWith(m_ID3Hdr.tag, "USLT")) {
+            info(*this, evt_info, "unsynchronized lyrics (USLT) skipped");
+            return 0;
+        }
         if (m_dataMode == AUDIO_LOCALFILE || (m_streamType == ST_WEBFILE)) {
             ps_ptr<char> tmp;
             ps_ptr<char> content_descriptor;
@@ -3405,6 +3415,8 @@ uint32_t Audio::resampleTo48kStereo(audiolib::resampler_t& rs, int32_t* input, u
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void IRAM_ATTR Audio::playChunk() {
     if (m_validSamples == 0) return; // nothing to do
+    /* 只有新一批样本才计数：m_plCh.count>0 表示上轮没写完，会 goto i2swrite 复用同一批。 */
+    if (m_plCh.count == 0) m_i2sSamplesOut += (uint32_t)m_validSamples;
 
     bool continueI2S = true;
     m_plCh.i2s_bytesConsumed = 0;
@@ -5757,6 +5769,14 @@ void Audio::calculateAudioTime(uint16_t bytesDecoderIn, uint16_t samples_decoder
         m_audioCurrentTime = round(audioCurrentTime);
     }
 
+    /* SYLT 解析（ID3 的同步歌词）是先 push 歌词行、再判断"后面还有没有 4 字节时间戳"，
+       所以当 SYLT 块在行尾结束时，m_syltLines 会比 m_syltTimeStamp 多一条；
+       时间戳一条都没解析出来时，m_syltTimeStamp 为空。
+       两张表必须以较小者为上界，否则 operator[] 越界——空 vector 的 data() 是 nullptr，
+       读 [0] 就是解引用 0，表现为 LoadProhibited 重启。 */
+    size_t syltN = m_syltLines.size();
+    if (m_syltTimeStamp.size() < syltN) syltN = m_syltTimeStamp.size();
+
     if (m_haveNewFilePos && (m_cat.avrBitRate || m_cat.nominalBitRate)) {
         uint32_t posWhithinAudioBlock = m_haveNewFilePos - m_audioDataStart;
         float    newTime = 0;
@@ -5770,8 +5790,8 @@ void Audio::calculateAudioTime(uint16_t bytesDecoderIn, uint16_t samples_decoder
         m_cat.sumBytesIn = posWhithinAudioBlock;
         m_haveNewFilePos = 0;
         m_cat.syltIdx = 0;
-        if (m_syltLines.size()) {
-            while (m_cat.syltIdx < m_syltLines.size()) {
+        if (syltN) {
+            while (m_cat.syltIdx < syltN) {
                 if (m_audioCurrentTime * 1000 < m_syltTimeStamp[m_cat.syltIdx]) break;
                 m_cat.syltIdx++;
             }
@@ -5779,9 +5799,9 @@ void Audio::calculateAudioTime(uint16_t bytesDecoderIn, uint16_t samples_decoder
         }
     }
 
-    if (m_syltLines.size()) {
+    if (syltN) {
         //  AUDIO_LOG_INFO("%f", audioCurrentTime * 1000); // ms
-        if (m_cat.syltIdx >= m_syltLines.size()) return;
+        if (m_cat.syltIdx >= syltN) return;
         if (m_audioCurrentTime * 1000 > m_syltTimeStamp[m_cat.syltIdx]) {
             info(*this, evt_lyrics, "%s", m_syltLines[m_cat.syltIdx].c_get());
             m_cat.syltIdx++;

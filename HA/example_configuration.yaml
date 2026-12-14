@@ -1,0 +1,30 @@
+
+# Configure a default setup of Home Assistant (frontend, api, etc)
+default_config:
+
+# Text to speech
+tts:
+  - platform: google_translate
+
+group: !include groups.yaml
+automation: !include automations.yaml
+script: !include scripts.yaml
+scene: !include scenes.yaml
+
+# yoRadio entity
+#
+# root_topic MUST be "yoradio" WITHOUT a trailing slash.
+#   firmware (yoRadio/mqttoptions.h): MQTT_ROOT_TOPIC "yoradio/" + "command"
+#   this component                  : root_topic + "/command"
+# -> both land on "yoradio/command". Put the slash on both sides and you get
+#    "yoradio//command" vs "yoradio/command", and the entity never updates.
+#
+# max_volume is yoRadio's native 0..100 percentage scale.
+#
+# The switch / number / sensors that complete the integration are in
+# configuration.yoradio.yaml — merge those sections into your configuration.yaml.
+media_player:
+  - platform: yoradio
+    name: yoRadio
+    root_topic: yoradio
+    max_volume: "100"

@@ -11,6 +11,7 @@ class ScrollWidget;
 class PlayListWidget;
 class BitrateWidget;
 class StationNumWidget;
+class BatteryWidget;
 class PlayModeWidget;
 class StatusWidget;
 class FillWidget;
@@ -28,6 +29,7 @@ class Display {
   public:
     uint16_t currentPlItem;
     uint16_t numOfNextStation;
+    uint8_t  catPlItem = 1;      /* 分类页高亮项：0 = 全部电台，1..catTotal = 分类 */
     displayMode_e _mode;
   public:
     Display() {};
@@ -58,6 +60,7 @@ class Display {
     PlayListWidget *_plwidget;
     BitrateWidget *_fullbitrate;
     StationNumWidget *_stationNum = nullptr;
+    BatteryWidget    *_battery    = nullptr;
     PlayModeWidget   *_playMode   = nullptr;
     StatusWidget     *_speechWidget = nullptr;
     StatusWidget     *_blfadeWidget = nullptr;
@@ -76,11 +79,14 @@ class Display {
     Page *_boot;
     TextWidget *_bootstring, *_volip, *_voltxt, *_rssi, *_bitrate;
     bool _locked = false;
+    bool _lowBattShown = false;
+    uint32_t _lowBattAt = 0;
     uint8_t _bootStep;
     void _time(bool redraw = false);
     void _apScreen();
     void _swichMode(displayMode_e newmode);
     void _drawPlaylist();
+    void _drawCategories();
     void _volume();
     void _title();
     void _utf8_clean(char *s);  //"módosítás"
@@ -107,6 +113,7 @@ class Display {
   public:
     uint16_t currentPlItem;
     uint16_t numOfNextStation;
+    uint8_t  catPlItem = 1;
     displayMode_e _mode;
   public:
     Display() {};
