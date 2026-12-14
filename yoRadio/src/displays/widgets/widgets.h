@@ -382,6 +382,7 @@ class PlayListWidget: public Widget {
     void _drawScrollCenter(uint16_t currentItem);
 
     void _printMoving(uint8_t pos, const char* item);
+    void _printCatRow(uint8_t pos, const char* item);
     void _printScroll(uint8_t pos, const char* item);
 
     void _loadPlaylistPage(int pageIndex, int itemsPerPage);

@@ -2106,6 +2106,39 @@ void PlayListWidget::_loadPlaylistPage(int pageIndex, int itemsPerPage) {
   #define CAT_ALL_LABEL "ALL STATIONS"
 #endif
 
+/* 分类页行绘制。
+   不能复用 _printMoving：它把选中行的文字色设为 theme.plcurrent，背景仍是
+   theme.background。playlistMode=0 时 plcurrent 是黑色、background 是深色，
+   选中行会变成黑字深底而"消失"，即第一级菜单看不到光标。
+   _printScroll 的反白底带（plcurrent/plcurrentbg）才是本机的列表高亮样式，
+   但它带距离渐变，分类页只有个位数条目且顶部对齐，渐变会把下方条目压暗。
+   故这里单列一份：选中行反白底带，其余统一正文色，不做渐变。 */
+void PlayListWidget::_printCatRow(uint8_t pos, const char* item) {
+
+  if (pos >= _plTtemsCount) return;
+
+  int16_t yPos = _plYStart + pos * _plItemHeight;
+  bool isSelected = (pos == _plCurrentPos);
+
+  uint16_t fgColor = isSelected ? config.theme.plcurrent   : config.theme.playlist[0];
+  uint16_t bgColor = isSelected ? config.theme.plcurrentbg : config.theme.background;
+
+  dsp.fillRect(0, yPos, dsp.width(), _plItemHeight - 1, bgColor);
+
+  if (item && item[0] != '\0') {
+    const GFXfont* _plfont = yoScrollFont(playlistConf.widget.textsize);
+    uint8_t _plH    = yoFontHeight(_plfont);
+    int16_t _plBase = yoBaselineOffset(_plfont);
+    dsp.setFont(_plfont);
+    dsp.setTextSize(1);
+    dsp.setTextColor(fgColor, bgColor);
+    int16_t _plY = yPos + (_plItemHeight - _plH) / 2 + _plBase;
+    dsp.setCursor(TFT_FRAMEWDT, _plY);
+    yoPrintUtf8(dsp, item, fgColor, bgColor, _plfont);
+    dsp.setFont();
+  }
+}
+
 void PlayListWidget::drawCategories(uint8_t selected) {
 #ifndef DSP_LCD
   uint8_t items = (uint8_t)(config.catTotal() + 1);   /* 0 = 全部电台 */
@@ -2121,14 +2154,14 @@ void PlayListWidget::drawCategories(uint8_t selected) {
   char buf[80];
   for (uint8_t i = 0; i < per; i++) {
     uint8_t idx = (uint8_t)(top + i);
-    if (idx >= items) { _printMoving(i, ""); continue; }
+    if (idx >= items) { _printCatRow(i, ""); continue; }
     if (idx == 0) {
       snprintf(buf, sizeof(buf), "%s (%u)", CAT_ALL_LABEL, (unsigned)config.playlistLength());
     } else {
       snprintf(buf, sizeof(buf), "%s (%u)",
                config.catNameAt((uint8_t)(idx - 1)), (unsigned)config.catCountAt((uint8_t)(idx - 1)));
     }
-    _printMoving(i, buf);
+    _printCatRow(i, buf);
   }
   _plLastGlobalPos = (int16_t)selected + 1;
   if (_current) _current->setText("");
