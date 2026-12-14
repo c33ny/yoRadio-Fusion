@@ -365,6 +365,10 @@ class PlayListWidget: public Widget {
     ScrollWidget* _current;
 
     uint16_t _plItemHeight, _plTtemsCount, _plCurrentPos;
+    /* 分类页（第一级）的高亮屏幕行。与 _plCurrentPos 分开保存：
+       _plCurrentPos 是电台列表的居中锚点（同时决定 _plbackground 的位置），
+       分类页若复用它会污染电台列表的高亮位置。 */
+    uint16_t _plCatPos;
     int      _plYStart;
 
     // ===== Moving cursor cache =====

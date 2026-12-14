@@ -2062,6 +2062,7 @@ void PlayListWidget::init(ScrollWidget* current) {
       _plTtemsCount--;
 
   _plCurrentPos = _plTtemsCount / 2;
+  _plCatPos     = 0;
 
   // moving cache reset
   for (int i = 0; i < MAX_PL_PAGE_ITEMS; i++)
@@ -2074,6 +2075,7 @@ void PlayListWidget::init(ScrollWidget* current) {
 #else
   _plTtemsCount = PLMITEMS;
   _plCurrentPos = 1;
+  _plCatPos     = 0;
 #endif
 }
 
@@ -2118,7 +2120,7 @@ void PlayListWidget::_printCatRow(uint8_t pos, const char* item) {
   if (pos >= _plTtemsCount) return;
 
   int16_t yPos = _plYStart + pos * _plItemHeight;
-  bool isSelected = (pos == _plCurrentPos);
+  bool isSelected = (pos == _plCatPos);   /* 分类页专用高亮位置，见 widgets.h */
 
   uint16_t fgColor = isSelected ? config.theme.plcurrent   : config.theme.playlist[0];
   uint16_t bgColor = isSelected ? config.theme.plcurrentbg : config.theme.background;
@@ -2146,7 +2148,10 @@ void PlayListWidget::drawCategories(uint8_t selected) {
   if (per == 0) return;
 
   uint8_t top = (selected >= per) ? (uint8_t)(selected - per + 1) : 0;
-  _plCurrentPos = (uint16_t)(selected - top);
+  /* 只写分类页自己的锚点。_plCurrentPos 是电台列表"居中行"的锚点，同时被
+     display 侧的 _plbackground 背景框（currentTop()）用来定位；在这里改写它会让
+     随后进入的电台列表把高亮画到顶部，而背景框仍留在中间。 */
+  _plCatPos = (uint16_t)(selected - top);
 
   dsp.fillRect(0, _plYStart, dsp.width(),
                (int16_t)per * _plItemHeight, config.theme.background);
@@ -2180,6 +2185,11 @@ void PlayListWidget::drawPlaylist(uint16_t currentItem) {
   if (config.store.playlistMode == 1) {
     _drawMovingCursor(currentItem);
   } else {
+    /* 居中滚动模式下高亮固定在正中，这个锚点必须始终等于列表中心。
+       历史上它只在 init() 里设一次，任何改动它的路径都会让高亮脱离中心
+       （_drawScrollCenter 用 currentItem - _plCurrentPos 算起始行，_printScroll
+       用 pos == _plCurrentPos 判高亮，两者必须同一个值）。这里每次刷新都复位。 */
+    _plCurrentPos = _plTtemsCount / 2;
     _drawScrollCenter(currentItem);
   }
 #else
