@@ -466,7 +466,10 @@ webserver.on("/ircodes.csv", HTTP_GET, [](AsyncWebServerRequest *request){
 webserver.on("/setClockFont", HTTP_GET, [](AsyncWebServerRequest *request){
   CmdHttp::handleSetClockFont(request);
 });
-  webserver.serveStatic("/", SPIFFS, "/www/").setCacheControl("max-age=31536000");
+  // Web UI assets live in LittleFS and are edited/uploaded independently of the
+  // firmware, so they must not be cached for a year: otherwise a fixed page keeps
+  // serving the previous style.css / script.js until the user hard-refreshes.
+  webserver.serveStatic("/", SPIFFS, "/www/").setCacheControl("no-store");
 
 #ifdef CORS_DEBUG
   DefaultHeaders::Instance().addHeader(F("Access-Control-Allow-Origin"), F("*"));
@@ -527,7 +530,7 @@ void NetServer::chunkedHtmlPage(const String& contentType, AsyncWebServerRequest
   display.lock();
   #endif
   response = request->beginChunkedResponse(contentType, chunkedHtmlPageCallback);
-  response->addHeader("Cache-Control","max-age=31536000");
+  response->addHeader("Cache-Control","no-store");
   request->send(response);
 }
 
@@ -1222,7 +1225,7 @@ void handleNotFound(AsyncWebServerRequest * request) {
   if (strcmp(request->url().c_str(), "/settings.html") == 0 || strcmp(request->url().c_str(), "/update.html") == 0 || strcmp(request->url().c_str(), "/ir.html") == 0){
     //request->send_P(200, "text/html", index_html);
     AsyncWebServerResponse *response = request->beginResponse_P(200, "text/html", index_html);
-    response->addHeader("Cache-Control","max-age=31536000");
+    response->addHeader("Cache-Control","no-store");
     request->send(response);
     return;
   }
@@ -1264,7 +1267,7 @@ void handleIndex(AsyncWebServerRequest * request) {
   if (strcmp(request->url().c_str(), "/") == 0 && request->params() == 0) {
     if(network.status == CONNECTED) {
       AsyncWebServerResponse *response = request->beginResponse_P(200, "text/html", index_html);
-      response->addHeader("Cache-Control","max-age=31536000");
+      response->addHeader("Cache-Control","no-store");
       request->send(response);
       //request->send_P(200, "text/html", index_html); 
     } else request->redirect("/settings.html");
