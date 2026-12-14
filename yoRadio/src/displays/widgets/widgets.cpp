@@ -2062,7 +2062,6 @@ void PlayListWidget::init(ScrollWidget* current) {
       _plTtemsCount--;
 
   _plCurrentPos = _plTtemsCount / 2;
-  _plCatPos     = 0;
 
   // moving cache reset
   for (int i = 0; i < MAX_PL_PAGE_ITEMS; i++)
@@ -2075,7 +2074,6 @@ void PlayListWidget::init(ScrollWidget* current) {
 #else
   _plTtemsCount = PLMITEMS;
   _plCurrentPos = 1;
-  _plCatPos     = 0;
 #endif
 }
 
@@ -2108,67 +2106,36 @@ void PlayListWidget::_loadPlaylistPage(int pageIndex, int itemsPerPage) {
   #define CAT_ALL_LABEL "ALL STATIONS"
 #endif
 
-/* 分类页行绘制。
-   不能复用 _printMoving：它把选中行的文字色设为 theme.plcurrent，背景仍是
-   theme.background。playlistMode=0 时 plcurrent 是黑色、background 是深色，
-   选中行会变成黑字深底而"消失"，即第一级菜单看不到光标。
-   _printScroll 的反白底带（plcurrent/plcurrentbg）才是本机的列表高亮样式，
-   但它带距离渐变，分类页只有个位数条目且顶部对齐，渐变会把下方条目压暗。
-   故这里单列一份：选中行反白底带，其余统一正文色，不做渐变。 */
-void PlayListWidget::_printCatRow(uint8_t pos, const char* item) {
-
-  if (pos >= _plTtemsCount) return;
-
-  int16_t yPos = _plYStart + pos * _plItemHeight;
-  bool isSelected = (pos == _plCatPos);   /* 分类页专用高亮位置，见 widgets.h */
-
-  uint16_t fgColor = isSelected ? config.theme.plcurrent   : config.theme.playlist[0];
-  uint16_t bgColor = isSelected ? config.theme.plcurrentbg : config.theme.background;
-
-  dsp.fillRect(0, yPos, dsp.width(), _plItemHeight - 1, bgColor);
-
-  if (item && item[0] != '\0') {
-    const GFXfont* _plfont = yoScrollFont(playlistConf.widget.textsize);
-    uint8_t _plH    = yoFontHeight(_plfont);
-    int16_t _plBase = yoBaselineOffset(_plfont);
-    dsp.setFont(_plfont);
-    dsp.setTextSize(1);
-    dsp.setTextColor(fgColor, bgColor);
-    int16_t _plY = yPos + (_plItemHeight - _plH) / 2 + _plBase;
-    dsp.setCursor(TFT_FRAMEWDT, _plY);
-    yoPrintUtf8(dsp, item, fgColor, bgColor, _plfont);
-    dsp.setFont();
-  }
-}
-
+/* 分类页（第一级）与电台列表（第二级）采用完全相同的视觉语言：
+   - 高亮行固定在屏幕正中，锚点就是 _plCurrentPos = _plTtemsCount / 2，
+     与 display 侧 _plbackground 背景带的定位来源（currentTop()）是同一个值；
+   - 内容随选择上下滚动，selected 只决定滚动窗口的起点；
+   - 行绘制统一交给 _printScroll（选中行反白底带，其余行按距离渐变）。
+   因此不再需要分类页专用的高亮位置：两页共用一个锚点，天然对齐。 */
 void PlayListWidget::drawCategories(uint8_t selected) {
 #ifndef DSP_LCD
   uint8_t items = (uint8_t)(config.catTotal() + 1);   /* 0 = 全部电台 */
   uint8_t per   = _plTtemsCount;
   if (per == 0) return;
 
-  uint8_t top = (selected >= per) ? (uint8_t)(selected - per + 1) : 0;
-  /* 只写分类页自己的锚点。_plCurrentPos 是电台列表"居中行"的锚点，同时被
-     display 侧的 _plbackground 背景框（currentTop()）用来定位；在这里改写它会让
-     随后进入的电台列表把高亮画到顶部，而背景框仍留在中间。 */
-  _plCatPos = (uint16_t)(selected - top);
+  _plCurrentPos = (uint16_t)(per / 2);
+  int from = (int)selected - (int)_plCurrentPos;
 
   dsp.fillRect(0, _plYStart, dsp.width(),
                (int16_t)per * _plItemHeight, config.theme.background);
 
   char buf[80];
   for (uint8_t i = 0; i < per; i++) {
-    uint8_t idx = (uint8_t)(top + i);
-    if (idx >= items) { _printCatRow(i, ""); continue; }
+    int idx = from + (int)i;
+    if (idx < 0 || idx >= (int)items) { _printScroll(i, ""); continue; }
     if (idx == 0) {
       snprintf(buf, sizeof(buf), "%s (%u)", CAT_ALL_LABEL, (unsigned)config.playlistLength());
     } else {
       snprintf(buf, sizeof(buf), "%s (%u)",
                config.catNameAt((uint8_t)(idx - 1)), (unsigned)config.catCountAt((uint8_t)(idx - 1)));
     }
-    _printCatRow(i, buf);
+    _printScroll(i, buf);
   }
-  _plLastGlobalPos = (int16_t)selected + 1;
   if (_current) _current->setText("");
 #else
   config.setViewCat(CAT_ALL);
@@ -2185,10 +2152,10 @@ void PlayListWidget::drawPlaylist(uint16_t currentItem) {
   if (config.store.playlistMode == 1) {
     _drawMovingCursor(currentItem);
   } else {
-    /* 居中滚动模式下高亮固定在正中，这个锚点必须始终等于列表中心。
-       历史上它只在 init() 里设一次，任何改动它的路径都会让高亮脱离中心
-       （_drawScrollCenter 用 currentItem - _plCurrentPos 算起始行，_printScroll
-       用 pos == _plCurrentPos 判高亮，两者必须同一个值）。这里每次刷新都复位。 */
+    /* 居中滚动模式下高亮固定在正中，锚点必须始终等于列表中心：_drawScrollCenter
+       用 currentItem - _plCurrentPos 算起始行，_printScroll 用 pos == _plCurrentPos
+       判高亮，_plbackground 又按 currentTop() 定位，三者必须同一个值。
+       drawCategories() 用的是同一个值，因此两级列表的高亮落在同一屏幕行。 */
     _plCurrentPos = _plTtemsCount / 2;
     _drawScrollCenter(currentItem);
   }
